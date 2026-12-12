@@ -28,7 +28,12 @@ def duration_minutes(start_at: str, end_at: str) -> int:
 
 def facial_massage_minutes(service: Optional[str], duration_min: int) -> Tuple[int, int]:
     """Return (massage_min, facial_min) for tip/split logic; total ~= duration."""
+    import re
     lower = (service or "").lower()
+    named = re.search(r"\b(?:w|with)\s+(\d+)\s*min(?:ute)?s?\s+massage\b", lower)
+    if named and ("relax" in lower or "package" in lower):
+        massage_min = min(max(1, int(named.group(1))), max(0, duration_min))
+        return (massage_min, max(0, duration_min - massage_min))
     if (
         ("custom facial" in lower or "facial custom" in lower or "facial package" in lower)
         and "massage" in lower
@@ -109,16 +114,137 @@ def _couple_single_facial_split_bounds(booking: Dict, ov: Optional[Any]) -> Opti
         booking["end_at"],
     ):
         return None
-    dur = duration_minutes(booking["start_at"], booking["end_at"])
+    late_min = int(booking.get("late_extend_minutes") or 0)
+    if late_min < 0:
+        late_min = 0
+    early_min = int(booking.get("early_shift_minutes") or 0)
+    if early_min < 0:
+        early_min = 0
+    dur = duration_minutes(booking["start_at"], booking["end_at"]) - late_min + early_min
+    if dur < 0:
+        dur = 0
     m_min, f_min = facial_massage_minutes(booking.get("service"), dur)
     if m_min <= 0 or f_min <= 0:
         return None
-    start_ts = _parse_iso_to_ts(booking["start_at"])
+    start_ts = _parse_iso_to_ts(booking["start_at"]) - early_min * 60.0
     end_ts = _parse_iso_to_ts(booking["end_at"])
-    facial_start_ts = start_ts + m_min * 60.0
+    facial_start_ts = start_ts + (m_min + late_min) * 60.0
     if facial_start_ts >= end_ts:
         return None
     return (start_ts, facial_start_ts, end_ts)
+
+
+def _square_two_people_segments(
+    booking: Dict,
+    ov: Optional[Any],
+    start_ts: float,
+    room: str,
+) -> Optional[List[Tuple[str, float, float]]]:
+    """Two people from one Square booking: same start, each service's own length, two rooms."""
+    mode = ((getattr(ov, "square_stack_mode", None) or "") if ov else "").strip()
+    if mode != "two_rooms":
+        return None
+    parts = booking.get("square_parts") or []
+    if not isinstance(parts, list) or len(parts) < 2:
+        return None
+
+    def mins(part) -> int:
+        try:
+            return int((part or {}).get("minutes") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    segs: List[Tuple[str, float, float]] = []
+    m0 = mins(parts[0])
+    if m0 > 0 and room and room not in ("UNASSIGNED", "ADDON"):
+        end0 = start_ts + m0 * 60.0
+        if room == "02D":
+            segs.append(("0", start_ts, end0))
+            segs.append(("2", start_ts, end0))
+        else:
+            segs.append((room, start_ts, end0))
+    dest = ((getattr(ov, "square_stack_room_2", None) or "") if ov else "").strip()
+    m1 = mins(parts[1])
+    if m1 > 0 and dest and dest not in ("UNASSIGNED", "ADDON", room):
+        end1 = start_ts + m1 * 60.0
+        if dest == "02D":
+            segs.append(("0", start_ts, end1))
+            segs.append(("2", start_ts, end1))
+        elif dest in _PHYSICAL_ROOM_IDS or dest in ("5", "6"):
+            segs.append((dest, start_ts, end1))
+    return segs
+
+
+def _manual_room_split(
+    booking: Dict,
+    ov: Optional[Any],
+    start_ts: float,
+    end_ts: float,
+) -> Optional[List[Tuple[str, float, float]]]:
+    """Last N minutes in another room. None when this booking is not split."""
+    if ov is None:
+        return None
+    try:
+        last = int(getattr(ov, "room_split_last_minutes", None) or 0)
+    except (TypeError, ValueError):
+        return None
+    dest = (getattr(ov, "room_split_room", None) or "").strip()
+    room = booking.get("room") or ""
+    if last <= 0 or not dest or dest in ("ADDON", room):
+        return None
+    split_ts = end_ts - last * 60.0
+    if split_ts <= start_ts or split_ts >= end_ts:
+        return None
+    segs: List[Tuple[str, float, float]] = []
+    if room == "02D":
+        segs.append(("0", start_ts, split_ts))
+        segs.append(("2", start_ts, split_ts))
+    else:
+        segs.append((room, start_ts, split_ts))
+    if dest == "UNASSIGNED":
+        return segs
+    if dest == "02D":
+        segs.append(("0", split_ts, end_ts))
+        segs.append(("2", split_ts, end_ts))
+    elif dest in _PHYSICAL_ROOM_IDS or dest in ("5", "6"):
+        segs.append((dest, split_ts, end_ts))
+    else:
+        return None
+    return segs
+
+
+def _single_package_facial_segments(booking, ov, start_ts, end_ts, room):
+    """Facial+massage in two rooms. None when they stay in one room."""
+    if (booking.get("type") or "").lower() == "couple":
+        return None
+    service = (booking.get("service") or "").lower()
+    if "facial" not in service or "massage" not in service:
+        return None
+    if room == "02D":
+        return None
+    dest = ((getattr(ov, "facial_portion_room", None) or "") if ov else "").strip()
+    if not dest or dest in ("UNASSIGNED", "ADDON", room):
+        return None
+    dur = max(0, int(round((end_ts - start_ts) / 60.0)))
+    massage_min, facial_min = facial_massage_minutes(booking.get("service"), dur)
+    if massage_min <= 0 or facial_min <= 0:
+        return None
+    frac = facial_min / float(massage_min + facial_min)
+    at = ((getattr(ov, "facial_at", None) or "") if ov else "").strip().lower()
+    split = start_ts + (end_ts - start_ts) * frac if at == "start" else end_ts - (end_ts - start_ts) * frac
+    if dest == "02D":
+        face_rooms = ["0", "2"]
+    elif dest in _PHYSICAL_ROOM_IDS or dest in ("5", "6"):
+        face_rooms = [dest]
+    else:
+        return None
+    if at == "start":
+        segs = [(r, start_ts, split) for r in face_rooms]
+        segs.append((room, split, end_ts))
+        return segs
+    segs = [(room, start_ts, split)]
+    segs.extend((r, split, end_ts) for r in face_rooms)
+    return segs
 
 
 def physical_busy_segments_ts(
@@ -134,6 +260,21 @@ def physical_busy_segments_ts(
         return []
     start_ts = _parse_iso_to_ts(booking["start_at"])
     end_ts = _parse_iso_to_ts(booking["end_at"])
+    early_min = int(booking.get("early_shift_minutes") or 0)
+    if early_min > 0:
+        start_ts -= early_min * 60.0
+
+    stacked = _square_two_people_segments(booking, ov, start_ts, room)
+    if stacked is not None:
+        return stacked
+
+    manual = _manual_room_split(booking, ov, start_ts, end_ts)
+    if manual is not None:
+        return manual
+
+    package_facial = _single_package_facial_segments(booking, ov, start_ts, end_ts, room)
+    if package_facial is not None:
+        return package_facial
 
     bounds = _couple_single_facial_split_bounds(booking, ov)
     if bounds is not None:
@@ -167,8 +308,16 @@ def facial_segment_start_iso(booking: Dict, ov: Optional[Any]) -> Optional[str]:
         from datetime import timedelta
 
         st = dateutil_parser.parse(booking["start_at"])
-        dur = duration_minutes(booking["start_at"], booking["end_at"])
+        late_min = int(booking.get("late_extend_minutes") or 0)
+        if late_min < 0:
+            late_min = 0
+        early_min = int(booking.get("early_shift_minutes") or 0)
+        if early_min < 0:
+            early_min = 0
+        dur = duration_minutes(booking["start_at"], booking["end_at"]) - late_min + early_min
+        if dur < 0:
+            dur = 0
         m_min, _ = facial_massage_minutes(booking.get("service"), dur)
-        return (st + timedelta(minutes=m_min)).isoformat()
+        return (st + timedelta(minutes=m_min + late_min - early_min)).isoformat()
     except Exception:
         return None

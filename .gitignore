@@ -52,3 +52,6 @@ calendar_screenshots/
 # Runtime roster overrides (auto-detected masseuse add/ignore choices)
 roster_overrides.json
 
+# Google Takeout / Business Profile reviews (customer comments)
+data/google_reviews/
+

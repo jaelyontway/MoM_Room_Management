@@ -133,6 +133,23 @@ def _booking_requests_shared_couple_room(booking: Dict) -> bool:
     return False
 
 
+def _promote_lone_couples_room_booking(booking: Dict, paired_ids: Set[str]) -> bool:
+    """
+    One Square booking whose notes ask for a couples room is two people in one double room
+    (often a facial whose price was doubled). Two separate bookings that already pair up
+    stay on the pair path.
+    """
+    if (booking.get("type") or "single") == "couple":
+        return False
+    bid = booking.get("booking_id")
+    if not bid or bid in paired_ids:
+        return False
+    if not _booking_requests_shared_couple_room(booking):
+        return False
+    booking["type"] = "couple"
+    return True
+
+
 def _mentions_back_walking(text: str) -> bool:
     """Customer/staff text mentions walking on the client's back (needs bar fixtures in Rm 1/3/4)."""
     t = (text or "").lower()
@@ -182,8 +199,33 @@ def _booking_service_looks_like_facial(booking: Dict) -> bool:
     return (bool(s) and "facial" in s) or (bool(d) and "facial" in d)
 
 
-# Single facial: best 4 → 0 → 2, then Rm 1, then couple-capable 6/5; Rm 3 last. (Couple facials use 02D / 5 / 6 elsewhere.)
+# Single facial: best 4 → 0 → 2, then Rm 1, then couple-capable 6/5; Rm 3 last.
+# A couples facial with no massage prefers merged 02C (02D) unless single massages need rooms 0 and 2.
 _FACIAL_SINGLE_TRY_ORDER = ("4", "0", "2", "1", "6", "5")
+_SINGLE_MASSAGE_ROOMS_BEFORE_02C = ("1", "3", "4")
+
+
+def _is_couple_facial_without_massage(booking: Dict) -> bool:
+    """Couple visit whose service is a facial and does not include a massage."""
+    if str(booking.get("type") or "single").lower() != "couple":
+        return False
+    if not _booking_service_looks_like_facial(booking):
+        return False
+    blob = f"{booking.get('service') or ''} {booking.get('display_service') or ''}".lower()
+    return "massage" not in blob
+
+
+def _booking_needs_single_massage_room(booking: Dict) -> bool:
+    """Single bodywork that uses a massage room. Facial-only visits do not."""
+    if str(booking.get("type") or "single").lower() == "couple":
+        return False
+    if booking_is_room_neutral_addon_only((booking.get("service") or "").strip()):
+        return False
+    if _booking_service_looks_like_facial(booking):
+        blob = f"{booking.get('service') or ''} {booking.get('display_service') or ''}".lower()
+        if "massage" not in blob:
+            return False
+    return True
 
 
 def _single_room_order_deprioritize_room3_for_facial(booking: Dict, base_order: List[str]) -> List[str]:
@@ -544,6 +586,14 @@ class RoomAssigner:
             for bid in g:
                 pair_group_by_id[bid] = g
 
+        for booking in sorted_bookings:
+            if _promote_lone_couples_room_booking(booking, set(pair_group_by_id)):
+                couple_time_bounds.append(self._booking_time_bounds(booking))
+                logger.info(
+                    "Couples-room note on one booking %s → couple (2 people, couples room)",
+                    (booking.get("booking_id") or "")[:14],
+                )
+
         for g in pair_groups:
             ids = tuple(g)
             ida, idb = ids[0], ids[1]
@@ -556,6 +606,7 @@ class RoomAssigner:
                 fake_couple,
                 room_intervals,
                 couple_time_bounds=couple_time_bounds,
+                peer_bookings=sorted_bookings,
             )
             b_primary["room"] = room
             b_secondary["room"] = room
@@ -602,6 +653,7 @@ class RoomAssigner:
                 booking,
                 room_intervals,
                 couple_time_bounds=couple_time_bounds,
+                peer_bookings=sorted_bookings,
             )
             
             booking['room'] = room
@@ -818,7 +870,10 @@ class RoomAssigner:
         repaired = False
         for b in candidates:
             room, reason = self._find_available_room(
-                b, ri, couple_time_bounds=couple_time_bounds
+                b,
+                ri,
+                couple_time_bounds=couple_time_bounds,
+                peer_bookings=sorted_bookings,
             )
             if room == "UNASSIGNED":
                 continue
@@ -1211,11 +1266,54 @@ class RoomAssigner:
             return False
         return True
 
+    def _single_massages_need_02c(
+        self,
+        booking: Dict,
+        peer_bookings: List[Dict],
+        room_intervals: Dict[str, List[Tuple[float, float]]],
+    ) -> bool:
+        """
+        True when an overlapping single massage cannot fit in Rm 1, 3, or 4.
+        Those visits take rooms 0 and 2 next, so merging them into 02C would block a massage.
+        """
+        c0, c1 = self._booking_time_bounds(booking)
+        own_id = booking.get("booking_id")
+        pending: List[Dict] = []
+        for other in peer_bookings:
+            if other is booking or other.get("booking_id") == own_id:
+                continue
+            if not _booking_needs_single_massage_room(other):
+                continue
+            if not _intervals_overlap(c0, c1, *self._booking_time_bounds(other)):
+                continue
+            room = (other.get("room") or "").strip()
+            if room and room not in ("0", "2", "UNASSIGNED", "ADDON"):
+                continue
+            pending.append(other)
+        if not pending:
+            return False
+        shadow: Dict[str, List[Tuple[float, float]]] = {
+            r: list(room_intervals.get(r) or []) for r in _SINGLE_MASSAGE_ROOMS_BEFORE_02C
+        }
+        pending.sort(key=lambda b: (self._booking_time_bounds(b)[0], -self._booking_duration_minutes(b)))
+        for other in pending:
+            b0, b1 = self._booking_time_bounds(other)
+            placed = False
+            for room in _SINGLE_MASSAGE_ROOMS_BEFORE_02C:
+                if self._room_free_for_interval(shadow, room, b0, b1):
+                    shadow[room].append((b0, b1))
+                    placed = True
+                    break
+            if not placed:
+                return True
+        return False
+
     def _find_available_room(
         self,
         booking: Dict,
         room_intervals: Dict[str, List[Tuple[float, float]]],
         couple_time_bounds: Optional[List[Tuple[float, float]]] = None,
+        peer_bookings: Optional[List[Dict]] = None,
     ) -> Tuple[str, Optional[str]]:
         """
         Find an available room for a booking.
@@ -1267,18 +1365,34 @@ class RoomAssigner:
             return is_free("0") and is_free("2")
         
         if booking_type == 'couple':
-            # COUPLE priority: 5 -> 6 -> 02D
-            logger.debug(f"  Checking couple rooms in priority order: 5, 6, 02D")
-            for room in ['5', '6']:
-                if is_free(room):
-                    logger.info(f"  ✓ Assigned room {room} to couple booking {booking_id}")
-                    return room, None
-            
-            # Try merged room 0+2 (HARD RULE: both must be free for entire duration)
-            # If either 0 or 2 is used by a single, 02D CANNOT be used
-            if can_use_02d():
-                logger.info(f"  ✓ Assigned room 02D to couple booking {booking_id}")
-                return '02D', None
+            # Couples massage: 5, then 6, then 02C. A free room 6 is used before 02C.
+            # Couples facial with no massage: 02C first, unless a single massage in this
+            # window cannot fit in Rm 1, 3, or 4 and needs rooms 0 and 2 left split.
+            facial_only = _is_couple_facial_without_massage(booking)
+            singles_need_02c = bool(
+                facial_only
+                and peer_bookings
+                and self._single_massages_need_02c(booking, peer_bookings, room_intervals)
+            )
+            if facial_only and not singles_need_02c:
+                couple_order = ['02D', '5', '6']
+            else:
+                couple_order = ['5', '6', '02D']
+            logger.debug(f"  Checking couple rooms in priority order: {', '.join(couple_order)}")
+            candidates: List[str] = []
+            for room in couple_order:
+                if room == '02D':
+                    if can_use_02d():
+                        candidates.append('02D')
+                elif is_free(room):
+                    candidates.append(room)
+            if candidates:
+                if facial_only and not singles_need_02c and '02D' in candidates:
+                    chosen = '02D'
+                else:
+                    chosen = candidates[0]
+                logger.info(f"  ✓ Assigned room {chosen} to couple booking {booking_id}")
+                return chosen, None
             
             reasons = []
             for label, r in [("Room 5", "5"), ("Room 6", "6"), ("Room 0", "0"), ("Room 2", "2")]:

@@ -17,6 +17,7 @@ class Event(BaseModel):
     reason: Optional[str] = None
     room_locked: Optional[bool] = None  # True if manager-assigned
     therapist_locked: Optional[bool] = None
+    therapist_desk_picked: Optional[bool] = None
     tip_amount: Optional[float] = None
     tip_cash: Optional[bool] = None  # checkout: tip paid in cash
     appointment_locked: Optional[bool] = None  # if True, past appt is editable
@@ -24,6 +25,7 @@ class Event(BaseModel):
     # Couple-only: second masseuse, second tip, check-in times
     therapist_2: Optional[str] = None
     therapist_locked_2: Optional[bool] = None
+    therapist_desk_picked_2: Optional[bool] = None
     tip_amount_2: Optional[float] = None
     tip_split_evenly: Optional[bool] = None
     arrived_at_1: Optional[str] = None   # ISO datetime when client 1 checked in
@@ -35,6 +37,7 @@ class Event(BaseModel):
     luxury_mini_facial_therapist_2: Optional[str] = None
     # Facial+massage (basic 55min, custom 85min): who does the facial; blank = masseuse does entire package
     facial_specialist: Optional[str] = None
+    facial_at: Optional[str] = None  # start | end; null = facial last
     # True when single + basic/custom facial with massage (55 or 85 min) so UI shows Facial Specialist box
     is_facial_with_massage: Optional[bool] = None
     # Couple in 02D: only one client gets post-massage facial → Rm 0 free during facial (facial in Rm 2)
@@ -43,6 +46,14 @@ class Event(BaseModel):
     facial_segment_start_at: Optional[str] = None  # ISO when facial portion starts (split display / occupancy)
     # When couple split is on: room assigned to the facial-only block (main `room` is couples massage room)
     facial_portion_room: Optional[str] = None
+    # Last N minutes of this booking are in room_split_room; the main room is only the earlier part.
+    room_split_last_minutes: Optional[int] = None
+    room_split_room: Optional[str] = None
+    # Two services on one Square booking. Parts are the real segment lengths (not the summed block).
+    square_parts: Optional[List[dict]] = None
+    square_stack_mode: Optional[str] = None  # sequential | two_rooms | couple
+    square_stack_room_2: Optional[str] = None
+    square_stack_prev_room: Optional[str] = None
     room_placement_override: Optional[bool] = None  # True = placed despite availability striping (manager confirmed)
     # Add-on note from kiosk (e.g. lavender aromatherapy, cupping)
     addon_note: Optional[str] = None
@@ -53,6 +64,7 @@ class Event(BaseModel):
     original_tip_paid: Optional[float] = None  # tip from Square payment (shown under Original)
     original_any_available: Optional[bool] = None  # True if booked "with any available" (show next to masseuse)
     prepayment_amount: Optional[float] = None  # prepayment in dollars (show on calendar and under Original)
+    service_price: Optional[float] = None  # catalog / label price in dollars (Check-Out Services paid amount)
     created_at: Optional[str] = None  # ISO datetime when booking was created (Square); used for "NEW" highlight
     # Customer profile: visits count from Square custom attribute (1 = first visit → "1stV"; ≥20 → loyalty)
     customer_visits: Optional[int] = None
@@ -79,6 +91,12 @@ class Event(BaseModel):
     # Calendar end can differ from Square when staff corrects a wrong Square block (see duration_adjust_minutes).
     square_end_at: Optional[str] = None  # ISO end from Square before adjustment; for "Original (Square)" time row
     duration_adjust_minutes: Optional[int] = None  # signed minutes added to Square end (positive = longer)
+    # Desk: customer arrived late. late_cut true = finish at scheduled end (shorter service).
+    late_start_at: Optional[str] = None
+    late_cut: Optional[bool] = None
+    late_cause: Optional[str] = None  # guest | us
+    # Desk: customer started early. Finish is earlier by the same amount (full service).
+    early_start_at: Optional[str] = None
     # Second guest (couples) and actual massage recipient when different from booker (from BookingOverride)
     checkin_partner_name: Optional[str] = None
     checkin_massage_recipient: Optional[str] = None
@@ -185,6 +203,16 @@ class UpdateCheckinClientNamesRequest(BaseModel):
     is_couple: bool = False
 
 
+class PhotoImportPin(BaseModel):
+    booking_id: str
+    room: str
+
+
+class PhotoImportApplyRequest(BaseModel):
+    date: str
+    pins: List[PhotoImportPin] = Field(default_factory=list)
+
+
 class UpdateRoomRequest(BaseModel):
     """Request schema for updating room assignment."""
     booking_id: str
@@ -211,6 +239,8 @@ class UpdateTherapistRequest(BaseModel):
     therapist: str
     locked: bool
     slot: Optional[int] = 1  # 1 or 2 for couple (second masseuse)
+    # True = chosen in a dropdown. False = clear that mark. Omit = leave the mark unchanged.
+    desk_picked: Optional[bool] = None
 
 
 class UpdateTipRequest(BaseModel):
@@ -221,6 +251,7 @@ class UpdateTipRequest(BaseModel):
     split_evenly: Optional[bool] = None    # split tip_amount between both
     split_minutes_first: Optional[int] = None  # single with 2 SRMs: minutes first therapist did (prorate tip)
     tip_cash: Optional[bool] = None  # True = cash tip (checkout checkbox)
+    apportion: Optional[bool] = None  # True = split one tip by facial vs massage time
 
 
 class CheckInRequest(BaseModel):
@@ -293,11 +324,57 @@ class SetDurationAdjustRequest(BaseModel):
     duration_adjust_minutes: Optional[int] = None  # signed int; None or 0 removes override
 
 
+class SetLateRequest(BaseModel):
+    """Customer arrived late. Null late_start_at clears it. late_cut keeps the scheduled finish (shorter service)."""
+    booking_id: str
+    date: str
+    late_start_at: Optional[str] = None  # ISO datetime; null clears
+    late_cut: bool = False
+    late_cause: Optional[str] = None  # guest = guest arrived late; us = spa running behind
+
+
+class SetEarlyRequest(BaseModel):
+    """Customer started early. Null early_start_at clears it. Finish moves earlier by the same minutes."""
+    booking_id: str
+    date: str
+    early_start_at: Optional[str] = None  # ISO datetime; null clears
+
+
+class UpdateFacialLayoutRequest(BaseModel):
+    """Where the facial sits in a facial+massage package, and its room if it leaves the massage room."""
+    booking_id: str
+    date: str
+    at: str  # start | end
+    room: Optional[str] = None  # null or same as the massage room = stay together
+
+
 class UpdateFacialSpecialistRequest(BaseModel):
     """Set who does the facial part for facial+massage (basic 55min, custom 85min). Blank = masseuse does entire package."""
     booking_id: str
     date: str
     therapist: Optional[str] = None  # Facial Specialist; null = one person did all
+
+
+class GoogleReviewUnmatchRequest(BaseModel):
+    """This Square guest is not the person who wrote the matched Google review."""
+    customer_id: str
+    review_id: str
+
+
+class UpdateSquareStackRequest(BaseModel):
+    """One Square booking listed two services back to back. Desk says what it really is."""
+    booking_id: str
+    date: str
+    mode: str  # sequential | two_rooms | couple
+    room_2: Optional[str] = None
+
+
+class UpdateRoomSplitRequest(BaseModel):
+    """Move the last N minutes of one booking into another room. Null last_minutes clears the split."""
+    booking_id: str
+    date: str
+    last_minutes: Optional[int] = None
+    room: Optional[str] = None
 
 
 class UpdateCouple02dSingleFacialRequest(BaseModel):

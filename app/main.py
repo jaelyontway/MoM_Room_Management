@@ -1,5 +1,5 @@
 """FastAPI main application."""
-from fastapi import FastAPI, Depends, Query, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, Depends, Query, HTTPException, UploadFile, File, Form, Body
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 from starlette.requests import Request
@@ -21,18 +21,21 @@ from app.database import init_db, get_db, SessionLocal
 from app.schemas import (
     DayResponse, Event, UpdateRoomRequest, DayLayoutFreezeRequest,
     UnlockRoomRequest, UpdateTherapistRequest, UpdateTipRequest,
-    SetSplitTimeRequest, SetCancelledNoShowRequest, SetDurationAdjustRequest,
+    SetSplitTimeRequest, SetCancelledNoShowRequest, SetDurationAdjustRequest, SetLateRequest, SetEarlyRequest,
     UnlockAppointmentRequest, UpdatePrepaymentRequest, UpdateTherapistOrderRequest,
     CheckInRequest, CheckInAddonNoteRequest, UpdatePressureRequest, UpdateFocusAreaRequest,
     ServiceRow, UpdateServiceRequest, ServicesListResponse,
-    UpdateLuxuryMiniFacialRequest, UpdateFacialSpecialistRequest, UpdateCouple02dSingleFacialRequest,
+    UpdateLuxuryMiniFacialRequest, UpdateFacialSpecialistRequest, UpdateFacialLayoutRequest, UpdateCouple02dSingleFacialRequest,
+    UpdateRoomSplitRequest, UpdateSquareStackRequest, GoogleReviewUnmatchRequest,
     VoiceBookRequest, VoiceBookResponse,
     UpdateCheckinClientNamesRequest,
     CustomerDeskNoteListResponse, CustomerDeskNoteItem, SaveCustomerDeskNoteRequest,
     AvailabilityAuditResponse, AvailabilityAuditServiceBlock, AvailabilityAuditSlotIssue,
     RosterActionRequest,
+    PhotoImportApplyRequest,
 )
 from app import roster_store
+from app.zh_translate import translate_desk
 from app.models import (
     RoomAssignment,
     RoomAssignmentUndo,
@@ -45,13 +48,16 @@ from app.models import (
     TherapistDayOrder,
     ServicePayRate,
     NoRoomNotificationSent,
+    PaySheetDay,
 )
 from app.room_assigner import RoomAssigner, booking_requires_back_walking_bar_room
 from app.room_occupancy import physical_busy_segments_ts, facial_segment_start_iso, is_couple_facial_with_massage
 from app.unassigned_suggestions import compute_unassigned_fix_suggestions
 from app import notifications as notifications_module
-from app.square_service import SquareService
+from app.square_service import SquareBookingsUnavailable, SquareService
 from app.mock_square import MockSquareService
+from app import google_reviews as google_reviews_mod
+from app.room_photo_import import parse_room_photo, square_orig_initials, normalize_room_token
 from config import Config, customer_display_excluded_from_calendar_and_counts
 import logging
 
@@ -402,9 +408,10 @@ def _addon_time_neutral_minutes(
         or "couple" in svc_l
     )
     has_aroma = has_aroma_word or has_lavender_scent or has_rose_scent
-    if has_pain and has_aroma:
-        return 10
-    if has_pain or has_aroma:
+    # Pain relief oil needs a Square duration to be listed. That time does not lengthen or shorten the massage.
+    if has_pain and not has_aroma:
+        return 0
+    if has_aroma:
         return 5
     if duration_min is not None and duration_min > 0:
         has_cupping = "cupping" in text or bool(
@@ -430,8 +437,16 @@ def _addon_time_neutral_minutes(
                 return delta
             if has_cupping and massage_ctx and 5 <= delta <= 60:
                 return delta
-        # Title has no "90 min" etc. but Square block is massage + parallel cupping line item
-        if advertised is None and has_cupping and massage_ctx and duration_min >= 75:
+        # Title has no "90 min" etc. A separate cupping line is already left out of the Square
+        # length, so a block that is already 60/90/120/… is the massage. Only peel minutes
+        # off a block that runs past one of those lengths (massage plus extra cupping time).
+        if (
+            advertised is None
+            and has_cupping
+            and massage_ctx
+            and duration_min >= 75
+            and int(duration_min) not in (60, 90, 120, 150, 180, 240)
+        ):
             for base in (120, 90, 60):
                 if duration_min > base:
                     d = duration_min - base
@@ -455,32 +470,24 @@ def _duration_minutes(start_at: str, end_at: str) -> int:
         return 0
 
 
-def _facial_massage_minutes(service: Optional[str], duration_min: int) -> tuple:
-    """Return (massage_min, facial_min) for tip proration. Total = massage_min + facial_min."""
+def _facial_massage_minutes(service: Optional[str], duration_min: int, package_type: Optional[str] = None) -> tuple:
+    """Return (massage_min, facial_min) for tip split.
+
+    Facial time is rounded: basic facial to 60 minutes, custom facial to 90,
+    and a facial inside a luxury package to 30. Massage is the rest of the visit.
+    """
     lower = (service or "").lower()
-    # Custom Facial Package w 90 min Massage — fixed split for tips (must be before generic "60 min" branch)
-    if (
-        ("custom facial" in lower or "facial custom" in lower or "facial package" in lower)
-        and "massage" in lower
-        and ("90 min" in lower or "90min" in lower or " 90 " in lower)
-    ):
-        return (90, 30)
-    # "Basic Facial w 60 min Massage" or "60 min massage" + facial → 60 massage, rest facial
-    if "60 min" in lower and "massage" in lower:
-        massage_min = 60
-        facial_min = max(0, duration_min - massage_min)
-        return (massage_min, facial_min)
-    # "Basic facial" 55 min slot: treat as 30 massage / 25 facial
-    if ("basic facial" in lower or "facial basic" in lower) and duration_min <= 65:
-        return (30, 25)
-    # Custom facial with massage: ~85 min (60+25) or ~90 min (60+30) typical Square duration
-    if ("custom facial" in lower or "facial custom" in lower) and 75 <= duration_min <= 105:
-        if duration_min >= 88:
-            return (60, 30)
-        return (60, 25)
-    # Default 50/50
-    half = duration_min // 2
-    return (half, duration_min - half)
+    luxury = (package_type or "") == "luxury" or "luxury" in lower
+    if luxury:
+        facial = 30
+    elif "custom" in lower and "facial" in lower:
+        facial = 90
+    else:
+        facial = 60
+    dur = max(0, int(duration_min or 0))
+    if dur > 0:
+        facial = min(facial, dur)
+    return (max(0, dur - facial), facial)
 
 
 def _is_facial_with_massage(service: Optional[str], booking_type: str, start_at: str, end_at: str) -> bool:
@@ -962,6 +969,20 @@ def get_square_service():
     return square_service
 
 
+@app.get("/api/translate-zh")
+def translate_zh(q: str = Query("", max_length=500)):
+    """English to Simplified Chinese, or Chinese to English, based on the typed text."""
+    text = " ".join((q or "").split())
+    if not text:
+        return {"zh": "", "text": "", "to": "zh"}
+    try:
+        result = translate_desk(text)
+    except Exception:
+        raise HTTPException(status_code=502, detail="Translation unavailable")
+    translated = result.get("text") or ""
+    return {"zh": translated, "text": translated, "to": result.get("to") or "zh"}
+
+
 @app.get("/api/status")
 async def get_status():
     """Get API status - whether using real Square API or mock data."""
@@ -1091,7 +1112,7 @@ def _assigned_bookings_for_date(
     else:
         if current_service.client:
             logger.info(f"[REAL API] Fetching Square bookings for {date}")
-            bookings = current_service.get_bookings_for_date(date)
+            bookings = current_service.get_bookings_for_date(date, raise_on_error=True)
             logger.info(f"[REAL API] Found {len(bookings)} bookings from Square")
             if len(bookings) == 0:
                 logger.info(f"[REAL API] No bookings found for {date} - this is normal if there are no appointments")
@@ -1251,6 +1272,8 @@ def build_day_response_for_date(
         room_locked = (ra.assigned_by == "manager") if ra else False
         therapist_locked = bool(ov and ov.therapist_locked)
         therapist_locked_2 = bool(ov and getattr(ov, "therapist_locked_2", False))
+        therapist_desk_picked = bool(ov and getattr(ov, "therapist_desk_picked", False))
+        therapist_desk_picked_2 = bool(ov and getattr(ov, "therapist_desk_picked_2", False))
         appointment_locked = bool(ov and ov.appointment_locked)
         is_past = date < today_str
         arrived_at_1 = ov.arrived_at_1.isoformat() if (ov and getattr(ov, "arrived_at_1", None)) else None
@@ -1333,21 +1356,32 @@ def build_day_response_for_date(
             reason=booking.get("reason"),
             room_locked=room_locked,
             therapist_locked=therapist_locked,
+            therapist_desk_picked=therapist_desk_picked,
             tip_amount=tip_amount,
             tip_cash=tip_cash,
             appointment_locked=appointment_locked,
             is_past=is_past,
             therapist_2=therapist_2,
             therapist_locked_2=therapist_locked_2,
+            therapist_desk_picked_2=therapist_desk_picked_2,
             tip_amount_2=tip_amount_2,
             tip_split_evenly=tip_split_evenly,
             arrived_at_1=arrived_at_1,
             arrived_at_2=arrived_at_2,
+            late_start_at=_late_start_iso(ov),
+            late_cut=(True if (ov and getattr(ov, "late_start_at", None) and bool(getattr(ov, "late_cut", False))) else None),
+            late_cause=(
+                (getattr(ov, "late_cause", None) or "").strip() or None
+                if (ov and getattr(ov, "late_start_at", None))
+                else None
+            ),
+            early_start_at=_early_start_iso(ov),
             luxury_mini_facial_done=luxury_mini_facial_done,
             luxury_separate_mini_facial=luxury_separate_mini_facial,
             luxury_mini_facial_therapist=luxury_mini_facial_therapist,
             luxury_mini_facial_therapist_2=luxury_mini_facial_therapist_2,
             facial_specialist=facial_specialist,
+            facial_at=((getattr(ov, "facial_at", None) or "").strip() or None) if ov else None,
             is_facial_with_massage=is_facial_with_massage,
             couple_02d_single_facial_only=couple_sf,
             is_couple_facial_with_massage=(
@@ -1355,6 +1389,19 @@ def build_day_response_for_date(
             ),
             facial_segment_start_at=fs_seg_at,
             facial_portion_room=facial_portion_room_val,
+            room_split_last_minutes=(
+                int(ov.room_split_last_minutes)
+                if (ov and getattr(ov, "room_split_last_minutes", None))
+                else None
+            ),
+            room_split_room=(
+                (getattr(ov, "room_split_room", None) or "").strip() or None
+                if ov else None
+            ),
+            square_parts=booking.get("square_parts") or None,
+            square_stack_mode=((getattr(ov, "square_stack_mode", None) or "").strip() or None) if ov else None,
+            square_stack_room_2=((getattr(ov, "square_stack_room_2", None) or "").strip() or None) if ov else None,
+            square_stack_prev_room=((getattr(ov, "square_stack_prev_room", None) or "").strip() or None) if ov else None,
             room_placement_override=(
                 True
                 if (ov and getattr(ov, "room_placement_override", False))
@@ -1385,6 +1432,11 @@ def build_day_response_for_date(
                         else None
                     )
                 )
+            ),
+            service_price=(
+                float(booking["service_price"])
+                if booking.get("service_price") is not None
+                else None
             ),
             created_at=booking.get("created_at"),
             customer_visits=booking.get("customer_visits"),
@@ -1574,7 +1626,14 @@ async def get_day(
         datetime.strptime(date, '%Y-%m-%d')
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
-    return build_day_response_for_date(db, date)
+    try:
+        return build_day_response_for_date(db, date)
+    except SquareBookingsUnavailable:
+        logger.warning("Square bookings unavailable for %s; not replacing the desk schedule", date)
+        raise HTTPException(
+            status_code=503,
+            detail="Couldn't reach Square. The schedule on screen was kept.",
+        )
 
 
 @app.get("/api/roster")
@@ -2168,6 +2227,64 @@ def _back_walking_room_alert_for_event(booking: Dict) -> Optional[str]:
     return None
 
 
+def _late_minutes_after_start(start_iso: str, late_dt) -> int:
+    """Minutes late_dt is after the scheduled start. 0 when missing, unparsable, or not later."""
+    if late_dt is None or not (start_iso or "").strip():
+        return 0
+    try:
+        start = dateutil_parser.parse(start_iso)
+        late = late_dt if isinstance(late_dt, datetime) else dateutil_parser.parse(str(late_dt))
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if late.tzinfo is None:
+            late = late.replace(tzinfo=timezone.utc)
+        mins = int(round((late - start).total_seconds() / 60.0))
+        return mins if mins > 0 else 0
+    except Exception:
+        return 0
+
+
+def _late_start_iso(ov) -> Optional[str]:
+    """ISO for a saved late start. Naive datetimes from SQLite are treated as UTC."""
+    if not ov or not getattr(ov, "late_start_at", None):
+        return None
+    ls = ov.late_start_at
+    if not hasattr(ls, "isoformat"):
+        return str(ls)
+    if getattr(ls, "tzinfo", None) is None:
+        return ls.replace(tzinfo=timezone.utc).isoformat()
+    return ls.isoformat()
+
+
+def _early_minutes_before_start(start_iso: str, early_dt) -> int:
+    """Minutes early_dt is before the scheduled start. 0 when missing, unparsable, or not earlier."""
+    if early_dt is None or not (start_iso or "").strip():
+        return 0
+    try:
+        start = dateutil_parser.parse(start_iso)
+        early = early_dt if isinstance(early_dt, datetime) else dateutil_parser.parse(str(early_dt))
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if early.tzinfo is None:
+            early = early.replace(tzinfo=timezone.utc)
+        mins = int(round((start - early).total_seconds() / 60.0))
+        return mins if mins > 0 else 0
+    except Exception:
+        return 0
+
+
+def _early_start_iso(ov) -> Optional[str]:
+    """ISO for a saved early start. Naive datetimes from SQLite are treated as UTC."""
+    if not ov or not getattr(ov, "early_start_at", None):
+        return None
+    es = ov.early_start_at
+    if not hasattr(es, "isoformat"):
+        return str(es)
+    if getattr(es, "tzinfo", None) is None:
+        return es.replace(tzinfo=timezone.utc).isoformat()
+    return es.isoformat()
+
+
 def _adjusted_booking_end_iso(square_end_iso: str, duration_adjust_minutes: int) -> str:
     """Shift Square end time by signed minutes for room grid + calendar (+ = longer block, − = shorter)."""
     if not duration_adjust_minutes or not (square_end_iso or "").strip():
@@ -2177,6 +2294,31 @@ def _adjusted_booking_end_iso(square_end_iso: str, duration_adjust_minutes: int)
         return (end_dt + timedelta(minutes=int(duration_adjust_minutes))).isoformat()
     except Exception:
         return square_end_iso
+
+
+def _infer_stacked_service_parts(service: Optional[str], start_at: str, end_at: str) -> Optional[list]:
+    """One service title with a comma and a long block: treat it as two stacked services."""
+    name = (service or "").strip()
+    if "," not in name:
+        return None
+    bits = [b.strip() for b in name.split(",") if b.strip()]
+    if len(bits) < 2:
+        return None
+    total = _duration_minutes(start_at, end_at)
+    if total < 90:
+        return None
+    # Only titles that start with a length, like "60 Minutes Lymphatic, Deep Tissue".
+    # A package name that merely contains a comma (Relax Package …, Eye Spa) stays one visit.
+    m = re.match(r"(\d+)\s*(?:minutes|min)\b", bits[0], re.I)
+    if not m:
+        return None
+    first = int(m.group(1))
+    if first <= 0 or first >= total:
+        return None
+    return [
+        {"name": bits[0], "minutes": first},
+        {"name": ", ".join(bits[1:]), "minutes": total - first},
+    ]
 
 
 def _booking_dict_for_assignment(booking: Dict, overrides_by_booking: Dict[str, BookingOverride]) -> Dict:
@@ -2214,17 +2356,53 @@ def _booking_dict_for_assignment(booking: Dict, overrides_by_booking: Dict[str, 
         except Exception:
             occupancy_end_iso = raw_square_end
     end_at = _adjusted_booking_end_iso(occupancy_end_iso, dm)
+    late_mins = 0
+    if ov and getattr(ov, "late_start_at", None) and not bool(getattr(ov, "late_cut", False)):
+        late_mins = _late_minutes_after_start(booking["start_at"], ov.late_start_at)
+    if late_mins:
+        end_at = _adjusted_booking_end_iso(end_at, late_mins)
+    early_mins = 0
+    if ov and getattr(ov, "early_start_at", None) and not getattr(ov, "late_start_at", None):
+        early_mins = _early_minutes_before_start(booking["start_at"], ov.early_start_at)
+    if early_mins:
+        end_at = _adjusted_booking_end_iso(end_at, -early_mins)
+    stack_mode = ((getattr(ov, "square_stack_mode", None) or "") if ov else "").strip()
+    stack_type = booking["type"]
+    square_parts = booking.get("square_parts") if isinstance(booking.get("square_parts"), list) else None
+    if not square_parts or len(square_parts) < 2:
+        square_parts = _infer_stacked_service_parts(booking.get("service"), booking["start_at"], raw_square_end)
+    if stack_mode in ("two_rooms", "couple") and square_parts and len(square_parts) >= 2:
+        lengths = []
+        for part in square_parts:
+            try:
+                n = int((part or {}).get("minutes") or 0)
+            except (TypeError, ValueError, AttributeError):
+                n = 0
+            if n > 0:
+                lengths.append(n)
+        use = (lengths[0] if stack_mode == "two_rooms" else max(lengths)) if lengths else 0
+        if use > 0:
+            try:
+                st = datetime.fromisoformat(str(booking["start_at"]).replace("Z", "+00:00"))
+                end_at = (st + timedelta(minutes=use)).isoformat()
+            except Exception:
+                pass
+        if stack_mode == "couple":
+            stack_type = "couple"
     return {
         "booking_id": bid,
         "therapist": booking["therapist"],
         "therapist_2": (booking.get("therapist_2") or "").strip() or None,
         "start_at": booking["start_at"],
         "end_at": end_at,
+        "square_parts": square_parts,
+        "late_extend_minutes": late_mins or None,
+        "early_shift_minutes": early_mins or None,
         "square_end_at": raw_square_end,
         "customer": booking["customer"],
         "customer_id": booking.get("customer_id") or "",
         "service": booking["service"],
-        "type": booking["type"],
+        "type": stack_type,
         "customer_note": booking.get("customer_note"),
         "seller_note": booking.get("seller_note"),
         "addon_note": addon_merged,
@@ -2341,7 +2519,7 @@ async def update_room(
         ).first()
         current_room_early = existing_early.room if existing_early else None
         slice_kind = (request.room_view_slice or "").strip().lower()
-        is_couple_facial_slice = slice_kind in ("couple_facial", "02d_facial")
+        is_couple_facial_slice = slice_kind in ("couple_facial", "02d_facial", "pkg_facial")
 
         if is_couple_facial_slice:
             ov_cur = db.query(BookingOverride).filter(
@@ -2575,6 +2753,141 @@ async def room_undo(date: str = Query(..., description="YYYY-MM-DD"), db: Sessio
     }
 
 
+_MAX_ROOM_PHOTO_BYTES = 12 * 1024 * 1024
+
+
+def _pin_imported_rooms(db: Session, date: str, pins: List[Dict[str, str]]) -> DayResponse:
+    """One undo snapshot, manager-pin each room, placement_override, then reassign once."""
+    cleaned: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for p in pins:
+        bid = str((p.get("booking_id") if isinstance(p, dict) else getattr(p, "booking_id", "")) or "").strip()
+        raw_room = str((p.get("room") if isinstance(p, dict) else getattr(p, "room", "")) or "")
+        room = normalize_room_token(raw_room)
+        if not bid or not room or bid in seen:
+            continue
+        seen.add(bid)
+        cleaned.append((bid, room))
+    if not cleaned:
+        return build_day_response_for_date(db, date)
+    _save_room_undo_snapshot(db, date)
+    now = datetime.now()
+    for bid, room in cleaned:
+        existing = db.query(RoomAssignment).filter(RoomAssignment.booking_id == bid).first()
+        if existing:
+            existing.room = room
+            existing.assigned_by = "manager"
+            existing.date = date
+            existing.reason = None
+            existing.updated_at = now
+        else:
+            db.add(RoomAssignment(
+                booking_id=bid,
+                room=room,
+                assigned_by="manager",
+                date=date,
+                reason=None,
+            ))
+        ov = db.query(BookingOverride).filter(
+            BookingOverride.booking_id == bid,
+            BookingOverride.date == date,
+        ).first()
+        if not ov:
+            ov = BookingOverride(booking_id=bid, date=date)
+            db.add(ov)
+        ov.room_placement_override = True
+        ov.updated_at = now
+    db.commit()
+    logger.info("Photo room import for %s: pinned %s manager rooms", date, len(cleaned))
+    return _run_full_room_reassign_for_date(db, date)
+
+
+@app.post("/api/room/import-photo")
+async def import_rooms_from_photo(
+    date: str = Form(...),
+    file: UploadFile = File(...),
+    apply: str = Form("true"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Read handwritten rooms from a Square orig-column screenshot and pin them in one step.
+
+    Skips per-booking confirmation prompts. Empty orig columns with a number are availability
+    or couple-add marks — no new bookings are created. Unclear writing and overlaps are listed
+    in `review` for the desk to check.
+    """
+    date = (date or "").strip()
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date (use YYYY-MM-DD)")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="No image data")
+    if len(raw) > _MAX_ROOM_PHOTO_BYTES:
+        raise HTTPException(status_code=400, detail="Image too large (max 12MB)")
+    day = build_day_response_for_date(db, date)
+    events = [e.model_dump(mode="json") for e in (day.events or [])]
+    extra_initials = [square_orig_initials(n) for n in effective_allowed_therapists()]
+    parsed = parse_room_photo(raw, events, date, extra_initials=extra_initials)
+    payload = parsed.as_dict()
+    fatal = any(r.kind == "error" for r in parsed.review) and not parsed.applied
+    do_apply = str(apply or "true").strip().lower() not in ("0", "false", "no", "preview")
+    if fatal:
+        return {
+            "success": False,
+            "message": parsed.review[0].message if parsed.review else "Could not read the photo",
+            "applied_count": 0,
+            "preview": not do_apply,
+            "day": day.model_dump(mode="json"),
+            **payload,
+        }
+    if do_apply and parsed.applied:
+        day = _pin_imported_rooms(
+            db,
+            date,
+            [{"booking_id": a.booking_id, "room": a.room} for a in parsed.applied],
+        )
+    changed = len(parsed.applied) if do_apply else 0
+    return {
+        "success": True,
+        "preview": not do_apply,
+        "message": (
+            f"Pinned {changed} room{'s' if changed != 1 else ''} from the photo"
+            if do_apply and changed
+            else (
+                "Check the numbers on the photo, drag any that are on the wrong appointment, then Approve."
+                if not do_apply
+                else "No room changes from the photo — see the review list"
+            )
+        ),
+        "applied_count": changed,
+        "day": day.model_dump(mode="json"),
+        **parsed.as_dict(),
+    }
+
+
+@app.post("/api/room/import-photo-apply")
+async def apply_rooms_from_photo_preview(
+    request: PhotoImportApplyRequest,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Pin rooms after the desk verifies overlay numbers (no per-change prompts)."""
+    date = (request.date or "").strip()
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date (use YYYY-MM-DD)")
+    pins = [{"booking_id": p.booking_id, "room": p.room} for p in (request.pins or [])]
+    day = _pin_imported_rooms(db, date, pins)
+    n = len(pins)
+    return {
+        "success": True,
+        "applied_count": n,
+        "message": f"Pinned {n} room{'s' if n != 1 else ''} from the photo",
+        "day": day.model_dump(mode="json"),
+    }
+
+
 @app.post("/api/room/unlock")
 async def unlock_room(request: UnlockRoomRequest, db: Session = Depends(get_db)):
     """Remove manager room assignment so the room can be auto-assigned again."""
@@ -2739,12 +3052,21 @@ async def update_therapist(request: UpdateTherapistRequest, db: Session = Depend
         ov = BookingOverride(booking_id=request.booking_id, date=request.date, therapist_locked=False)
         db.add(ov)
     slot = getattr(request, "slot", 1) or 1
+    desk_picked = getattr(request, "desk_picked", None)
     if slot == 2:
         ov.therapist_override_2 = request.therapist if request.locked else None
         ov.therapist_locked_2 = request.locked
+        if not request.locked:
+            ov.therapist_desk_picked_2 = False
+        elif desk_picked is not None:
+            ov.therapist_desk_picked_2 = bool(desk_picked)
     else:
         ov.therapist_override = request.therapist if request.locked else None
         ov.therapist_locked = request.locked
+        if not request.locked:
+            ov.therapist_desk_picked = False
+        elif desk_picked is not None:
+            ov.therapist_desk_picked = bool(desk_picked)
     ov.updated_at = datetime.now()
     db.commit()
     if slot == 2:
@@ -2882,39 +3204,38 @@ async def update_tip(request: UpdateTipRequest, db: Session = Depends(get_db)):
                 db.commit()
                 return {"success": True, "tip_amount": float(ov.tip_amount), "tip_amount_2": float(ov.tip_amount_2), "allocated": True}
 
-    # explicit_split not True: allows time-based proration when split_evenly is false or omitted (single facial)
-    if not is_couple and explicit_tip2 is None and explicit_split is not True and booking:
+    # One tip entered: split by rounded facial time only when checkout asks to apportion.
+    if not is_couple and explicit_tip2 is None and getattr(request, "apportion", None) is True and booking:
         service = booking.get("service") or ""
         start_at = booking.get("start_at") or ""
         end_at = booking.get("end_at") or ""
         duration_min = _duration_minutes(start_at, end_at)
         service_lower = (service or "").lower()
-
-        # Luxury: 90 min main, 30 min Facial Specialist (default split unless customer sets Tip 2 manually)
-        if ("luxury" in service_lower or "luxury package" in service_lower) and duration_min >= 100:
+        package_type = None
+        pt, _disp = _package_type_and_display(service, booking.get("type") or "", start_at, end_at)
+        package_type = pt
+        luxury = package_type == "luxury" or "luxury" in service_lower
+        facial_spec = ""
+        if luxury:
             facial_spec = (getattr(ov, "luxury_mini_facial_therapist", None) or "").strip()
-            if _luxury_separate_fs_active(ov) and facial_spec and facial_spec != primary:
-                ov.tip_amount = round(total_tip * 90 / 120, 2)
-                ov.tip_amount_2 = round(total_tip * 30 / 120, 2)
+        elif _is_facial_with_massage(service, "single", start_at, end_at):
+            facial_spec = (getattr(ov, "facial_specialist", None) or "").strip()
+        if facial_spec and facial_spec != primary:
+            massage_min, facial_min = _facial_massage_minutes(service, duration_min, package_type)
+            total_min = massage_min + facial_min
+            if total_min > 0 and facial_min > 0:
+                ov.tip_amount = round(total_tip * massage_min / total_min, 2)
+                ov.tip_amount_2 = round(total_tip - float(ov.tip_amount), 2)
                 ov.tip_split_evenly = False
                 ov.updated_at = datetime.now()
                 db.commit()
-                return {"success": True, "tip_amount": float(ov.tip_amount), "tip_amount_2": float(ov.tip_amount_2), "allocated": True}
+                return {"success": True, "tip_amount": float(ov.tip_amount), "tip_amount_2": float(ov.tip_amount_2), "allocated": True, "massage_min": massage_min, "facial_min": facial_min}
 
-        # Facial+massage: prorate by massage vs facial minutes
-        if _is_facial_with_massage(service, "single", start_at, end_at):
-            facial_spec = (getattr(ov, "facial_specialist", None) or "").strip()
-            if facial_spec and facial_spec != primary:
-                massage_min, facial_min = _facial_massage_minutes(service, duration_min)
-                total_min = massage_min + facial_min
-                if total_min > 0:
-                    ov.tip_amount = round(total_tip * massage_min / total_min, 2)
-                    ov.tip_amount_2 = round(total_tip * facial_min / total_min, 2)
-                    ov.tip_split_evenly = False
-                    ov.updated_at = datetime.now()
-                    db.commit()
-                    return {"success": True, "tip_amount": float(ov.tip_amount), "tip_amount_2": float(ov.tip_amount_2), "allocated": True}
-
+    # explicit_split not True: allows time-based proration when split_evenly is false or omitted (single facial)
+    if not is_couple and explicit_tip2 is None and explicit_split is not True and booking:
+        start_at = booking.get("start_at") or ""
+        end_at = booking.get("end_at") or ""
+        duration_min = _duration_minutes(start_at, end_at)
         # Single with time-split (two SRMs): prorate tip by split_minutes_first
         therapist_2_val = (getattr(ov, "therapist_override_2", None) or "").strip()
         split_min = getattr(request, "split_minutes_first", None)
@@ -2949,7 +3270,11 @@ async def update_tip(request: UpdateTipRequest, db: Session = Depends(get_db)):
         ov.tip_split_evenly = explicit_split
     ov.updated_at = datetime.now()
     db.commit()
-    return {"success": True, "tip_amount": float(ov.tip_amount)}
+    return {
+        "success": True,
+        "tip_amount": float(ov.tip_amount) if ov.tip_amount is not None else None,
+        "tip_amount_2": float(ov.tip_amount_2) if ov.tip_amount_2 is not None else None,
+    }
 
 
 @app.put("/api/booking/split-time")
@@ -2992,6 +3317,118 @@ async def set_cancelled_noshow(request: SetCancelledNoShowRequest, db: Session =
     ov.updated_at = datetime.now()
     db.commit()
     return {"success": True, "cancelled_or_noshow": ov.cancelled_or_noshow}
+
+
+@app.put("/api/booking/room-split")
+async def set_room_split(request: UpdateRoomSplitRequest, db: Session = Depends(get_db)):
+    """Keep the booking's room for the start, and put the last N minutes in another room."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked. Unlock it first to edit.")
+    valid_rooms = ['0', '1', '2', '3', '4', '5', '6', '02D', 'UNASSIGNED']
+    last = request.last_minutes
+    dest = (request.room or "").strip()
+    if dest.upper() == "02C":
+        dest = "02D"
+    clear = last is None or int(last) <= 0 or not dest
+    if not clear:
+        last = int(last)
+        if last < 15 or last > 24 * 60:
+            raise HTTPException(status_code=400, detail="Split length must be between 15 and 1440 minutes.")
+        if dest not in valid_rooms:
+            raise HTTPException(status_code=400, detail="Pick a room for the later part.")
+        ra = db.query(RoomAssignment).filter(RoomAssignment.booking_id == request.booking_id).first()
+        current = (ra.room if ra else "") or ""
+        if dest == current:
+            clear = True
+    ov = db.query(BookingOverride).filter(
+        BookingOverride.booking_id == request.booking_id,
+        BookingOverride.date == request.date,
+    ).first()
+    if not ov:
+        ov = BookingOverride(booking_id=request.booking_id, date=request.date)
+        db.add(ov)
+    if clear:
+        ov.room_split_last_minutes = None
+        ov.room_split_room = None
+    else:
+        ov.room_split_last_minutes = last
+        ov.room_split_room = dest
+    ov.updated_at = datetime.now()
+    db.commit()
+    return {
+        "success": True,
+        "last_minutes": ov.room_split_last_minutes,
+        "room": ov.room_split_room,
+    }
+
+
+def _restore_square_stack_room(db: Session, ov: BookingOverride, request: UpdateSquareStackRequest) -> None:
+    """Put the booking back in the room it had before a couples-room choice."""
+    prev = (getattr(ov, "square_stack_prev_room", None) or "").strip()
+    if not prev:
+        return
+    ra = db.query(RoomAssignment).filter(RoomAssignment.booking_id == request.booking_id).first()
+    if ra and (ra.room or "").strip() in ("5", "6", "02D"):
+        ra.room = prev
+        ra.assigned_by = "manager"
+        ra.date = request.date
+        ra.updated_at = datetime.now()
+    ov.square_stack_prev_room = None
+
+
+@app.put("/api/booking/square-stack")
+async def set_square_stack(request: UpdateSquareStackRequest, db: Session = Depends(get_db)):
+    """One Square booking listed two services back to back. Desk chooses one person, two rooms, or a couples room."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked. Unlock it first to edit.")
+    mode = (request.mode or "").strip()
+    if mode not in ("sequential", "two_rooms", "couple"):
+        raise HTTPException(status_code=400, detail="Choose back to back, two rooms, or a couples room.")
+    dest = (request.room_2 or "").strip()
+    if dest.upper() == "02C":
+        dest = "02D"
+    valid_rooms = ['0', '1', '2', '3', '4', '5', '6', '02D', 'UNASSIGNED']
+    if mode == "two_rooms" and dest not in valid_rooms:
+        raise HTTPException(status_code=400, detail="Pick the second person's room.")
+    ov = db.query(BookingOverride).filter(
+        BookingOverride.booking_id == request.booking_id,
+        BookingOverride.date == request.date,
+    ).first()
+    if not ov:
+        ov = BookingOverride(booking_id=request.booking_id, date=request.date)
+        db.add(ov)
+    if mode == "sequential":
+        ov.square_stack_mode = None
+        ov.square_stack_room_2 = None
+        _restore_square_stack_room(db, ov, request)
+    elif mode == "two_rooms":
+        ov.square_stack_mode = "two_rooms"
+        ov.square_stack_room_2 = dest
+        _restore_square_stack_room(db, ov, request)
+    else:
+        ov.square_stack_mode = "couple"
+        ov.square_stack_room_2 = None
+        ra = db.query(RoomAssignment).filter(RoomAssignment.booking_id == request.booking_id).first()
+        current = ((ra.room if ra else "") or "").strip()
+        if current not in ("5", "6", "02D"):
+            if not (ov.square_stack_prev_room or "").strip():
+                ov.square_stack_prev_room = current or "UNASSIGNED"
+            if ra:
+                ra.room = "5"
+                ra.assigned_by = "manager"
+                ra.date = request.date
+                ra.updated_at = datetime.now()
+            else:
+                db.add(RoomAssignment(
+                    booking_id=request.booking_id,
+                    room="5",
+                    assigned_by="manager",
+                    date=request.date,
+                    reason=None,
+                ))
+    ov.updated_at = datetime.now()
+    db.commit()
+    return {"success": True, "mode": ov.square_stack_mode or "sequential", "room_2": ov.square_stack_room_2}
 
 
 @app.put("/api/booking/couple-02d-single-facial")
@@ -3051,6 +3488,85 @@ async def set_duration_adjust(request: SetDurationAdjustRequest, db: Session = D
         ov.updated_at = datetime.now()
     db.commit()
     return {"success": True, "duration_adjust_minutes": raw}
+
+
+def _late_cause_value(raw: Optional[str]) -> Optional[str]:
+    cause = (raw or "").strip().lower()
+    return cause if cause in ("guest", "us") else None
+
+
+@app.put("/api/booking/late")
+async def set_booking_late(request: SetLateRequest, db: Session = Depends(get_db)):
+    """Save a late start. Clearing late_start_at removes it. late_cut keeps the scheduled finish."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked. Unlock it first to edit.")
+    raw = (request.late_start_at or "").strip()
+    late_dt = None
+    if raw:
+        try:
+            late_dt = dateutil_parser.parse(raw)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Late start time is not a valid time")
+        if late_dt.tzinfo is None:
+            late_dt = late_dt.replace(tzinfo=timezone.utc)
+    ov = db.query(BookingOverride).filter(
+        BookingOverride.booking_id == request.booking_id,
+        BookingOverride.date == request.date,
+    ).first()
+    if late_dt is None:
+        if ov:
+            ov.late_start_at = None
+            ov.late_cut = False
+            ov.late_cause = None
+            ov.updated_at = datetime.now()
+        db.commit()
+        return {"success": True, "late_start_at": None, "late_cut": False, "late_cause": None}
+    if not ov:
+        ov = BookingOverride(booking_id=request.booking_id, date=request.date)
+        db.add(ov)
+    ov.late_start_at = late_dt
+    ov.late_cut = bool(request.late_cut)
+    ov.late_cause = _late_cause_value(request.late_cause)
+    ov.early_start_at = None
+    ov.updated_at = datetime.now()
+    db.commit()
+    return {"success": True, "late_start_at": _late_start_iso(ov), "late_cut": bool(ov.late_cut), "late_cause": ov.late_cause}
+
+
+@app.put("/api/booking/early")
+async def set_booking_early(request: SetEarlyRequest, db: Session = Depends(get_db)):
+    """Save an early start. Clearing early_start_at removes it. Finish moves earlier by the same minutes."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked. Unlock it first to edit.")
+    raw = (request.early_start_at or "").strip()
+    early_dt = None
+    if raw:
+        try:
+            early_dt = dateutil_parser.parse(raw)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Early start time is not a valid time")
+        if early_dt.tzinfo is None:
+            early_dt = early_dt.replace(tzinfo=timezone.utc)
+    ov = db.query(BookingOverride).filter(
+        BookingOverride.booking_id == request.booking_id,
+        BookingOverride.date == request.date,
+    ).first()
+    if early_dt is None:
+        if ov:
+            ov.early_start_at = None
+            ov.updated_at = datetime.now()
+        db.commit()
+        return {"success": True, "early_start_at": None}
+    if not ov:
+        ov = BookingOverride(booking_id=request.booking_id, date=request.date)
+        db.add(ov)
+    ov.early_start_at = early_dt
+    ov.late_start_at = None
+    ov.late_cut = False
+    ov.late_cause = None
+    ov.updated_at = datetime.now()
+    db.commit()
+    return {"success": True, "early_start_at": _early_start_iso(ov)}
 
 
 @app.post("/api/check-in")
@@ -3332,6 +3848,33 @@ async def update_facial_specialist(request: UpdateFacialSpecialistRequest, db: S
     ov.updated_at = datetime.now()
     db.commit()
     return {"success": True, "therapist": ov.facial_specialist}
+
+
+@app.put("/api/booking/facial-layout")
+async def set_facial_layout(request: UpdateFacialLayoutRequest, db: Session = Depends(get_db)):
+    """Facial first or last in a facial+massage package. Room is only stored when it differs from the massage room."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked. Unlock it first to edit.")
+    at = (request.at or "").strip().lower()
+    if at not in ("start", "end"):
+        raise HTTPException(status_code=400, detail="Choose facial first or facial last.")
+    room = (request.room or "").strip()
+    if room.upper() == "02C":
+        room = "02D"
+    if room in ("", "SAME", "UNASSIGNED"):
+        room = None
+    ov = db.query(BookingOverride).filter(
+        BookingOverride.booking_id == request.booking_id,
+        BookingOverride.date == request.date,
+    ).first()
+    if not ov:
+        ov = BookingOverride(booking_id=request.booking_id, date=request.date)
+        db.add(ov)
+    ov.facial_at = at
+    ov.facial_portion_room = room
+    ov.updated_at = datetime.now()
+    db.commit()
+    return {"success": True, "at": ov.facial_at, "room": ov.facial_portion_room}
 
 
 @app.get("/api/therapist-order")
@@ -3632,7 +4175,136 @@ def _format_time_frame(start_at: str, end_at: str) -> str:
         return (start_at or "") + " - " + (end_at or "")
 
 
-def _build_day_grid(date: str, db: Session, current_service, pay_rates: Dict[str, float]) -> List[Dict]:
+def _paper_clock(dt: datetime) -> str:
+    """Hour as on the paper sheet: 2, 11:30, 12:10. No am/pm."""
+    h = dt.hour % 12
+    if h == 0:
+        h = 12
+    if dt.minute == 0:
+        return str(h)
+    return f"{h}:{dt.minute:02d}"
+
+
+def _paper_time_and_hour(start_at: str, end_at: str) -> Tuple[str, Optional[int]]:
+    """Paper duration column ('11-11:30') and the local start hour (0-23)."""
+    try:
+        start = datetime.fromisoformat((start_at or "").replace("Z", "+00:00"))
+        end = datetime.fromisoformat((end_at or "").replace("Z", "+00:00"))
+        cst = dateutil_tz.gettz("America/Chicago")
+        if start.tzinfo:
+            start = start.astimezone(cst)
+        if end.tzinfo:
+            end = end.astimezone(cst)
+        return _paper_clock(start) + "-" + _paper_clock(end), start.hour
+    except Exception:
+        return "", None
+
+
+def _minute_bucket(duration_min: int) -> int:
+    """The number written in the paper Price column: 30, 60, 90, or 120."""
+    d = int(duration_min or 0)
+    if d < 45:
+        return 30
+    if d < 75:
+        return 60
+    if d < 105:
+        return 90
+    return 120
+
+
+def _paper_room(room: Optional[str]) -> str:
+    r = (room or "").strip()
+    if r in ("02D", "02C", "02"):
+        return "02"
+    if r in ("UNASSIGNED", "ADDON", "—", "-"):
+        return ""
+    return r
+
+
+def _paper_customer(full_name: Optional[str]) -> str:
+    """First name only. The pay sheet is photographed by masseuses."""
+    short = _customer_short_name(full_name)
+    parts = (short or "").split()
+    return parts[0] if parts else ""
+
+
+def _paper_extra(service: Optional[str]) -> str:
+    """Notes that change pay: cupping, hands, feet, facial. Not the full service name."""
+    lower = (service or "").lower()
+    bits = []
+    if "cup" in lower:
+        bits.append("cupping")
+    if "custom" in lower and "facial" in lower:
+        bits.append("custom facial")
+    elif "facial" in lower:
+        bits.append("facial")
+    if "glove" in lower or "hand" in lower:
+        bits.append("hands")
+    if "sock" in lower or "foot" in lower or "feet" in lower:
+        bits.append("feet")
+    if "hydration" in lower:
+        bits.append("hydration")
+    if "heat" in lower and "heat" not in " ".join(bits):
+        bits.append("heat")
+    return " ".join(bits)
+
+
+# Minute bucket (paper Price column) → masseuse pay in dollars. Extras add on top.
+PAY_SHEET_MINUTE_PAY = {30: 15.0, 60: 30.0, 90: 45.0, 120: 60.0}
+PAY_SHEET_RULES = {
+    "minutes": {str(k): v for k, v in PAY_SHEET_MINUTE_PAY.items()},
+    "facial": 30.0,
+    "custom_facial": 40.0,
+    "cupping": 10.0,
+    "hands": 2.0,
+    "feet": 2.0,
+    "hydration": 2.0,
+    "heat": 2.0,
+}
+
+
+def _sheet_formula_pay(minutes, extra: Optional[str]) -> float:
+    """Dollar pay from the paper columns. Facial replaces the minute rate; cupping and hands/feet add."""
+    try:
+        m = int(minutes or 0)
+    except (TypeError, ValueError):
+        m = 0
+    text = (extra or "").lower()
+    if "custom" in text and "facial" in text:
+        base = PAY_SHEET_RULES["custom_facial"]
+    elif "facial" in text:
+        base = PAY_SHEET_RULES["facial"]
+    elif m in PAY_SHEET_MINUTE_PAY:
+        base = PAY_SHEET_MINUTE_PAY[m]
+    elif m <= 0:
+        base = 0.0
+    else:
+        nearest = min(PAY_SHEET_MINUTE_PAY, key=lambda k: abs(k - m))
+        base = PAY_SHEET_MINUTE_PAY[nearest]
+    if "cup" in text:
+        base += PAY_SHEET_RULES["cupping"]
+    if "hand" in text or "glove" in text:
+        base += PAY_SHEET_RULES["hands"]
+    if "foot" in text or "feet" in text or "sock" in text:
+        base += PAY_SHEET_RULES["feet"]
+    if "hydration" in text:
+        base += PAY_SHEET_RULES["hydration"]
+    if "heat" in text:
+        base += PAY_SHEET_RULES["heat"]
+    return round(base, 2)
+
+
+def _sheet_tip_amount(tip) -> float:
+    text = str(tip or "").strip().replace("$", "")
+    if not text or text.lower() == "x":
+        return 0.0
+    try:
+        return round(float(text), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _build_day_grid(date: str, db: Session, current_service, pay_rates: Dict[str, float], max_therapists: Optional[int] = 9) -> List[Dict]:
     """
     Build grid data for daily sheet: list of { name, appointments } for up to 9 therapists (3x3).
     Each appointment: appt_num, customer (short), service, room, time_frame, pay, tip.
@@ -3759,6 +4431,7 @@ def _build_day_grid(date: str, db: Session, current_service, pay_rates: Dict[str
         tip1, tip2, fs1_name, fs1_tip, fs2_name, fs2_tip = tips_for_booking(b)
         room = b.get("room") or "—"
         time_frame = _format_time_frame(b.get("start_at", ""), b.get("end_at", ""))
+        paper_time, start_hour = _paper_time_and_hour(b.get("start_at", ""), b.get("end_at", ""))
         customer = _customer_short_name(b.get("customer"))
         is_future = _is_appointment_future(b.get("start_at", ""))
 
@@ -3767,13 +4440,25 @@ def _build_day_grid(date: str, db: Session, current_service, pay_rates: Dict[str
                 return
             if th_name not in by_therapist:
                 by_therapist[th_name] = []
+            minutes = _minute_bucket(dur)
+            extra = _paper_extra(svc)
+            pay_rounded = round(pay_amt, 2)
+            formula = _sheet_formula_pay(minutes, extra)
             by_therapist[th_name].append({
                 "start_at": b.get("start_at", ""),
                 "customer": customer,
+                "customer_paper": _paper_customer(b.get("customer")),
                 "service": svc,
                 "room": room,
+                "room_paper": _paper_room(room),
                 "time_frame": time_frame,
-                "pay": round(pay_amt, 2),
+                "paper_time": paper_time,
+                "minutes": minutes,
+                "extra": extra,
+                "booking_id": bid,
+                "out_of_turn": start_hour is not None and start_hour < 10,
+                "pay": pay_rounded,
+                "pay_manual": abs(pay_rounded - formula) > 0.5,
                 "tip": round(tip_amt, 2),
                 "is_future": is_future,
             })
@@ -3805,17 +4490,137 @@ def _build_day_grid(date: str, db: Session, current_service, pay_rates: Dict[str
         if name not in seen:
             seen.add(name)
             ordered_names.append(name)
-    sorted_therapists = ordered_names[:9]
+    names = ordered_names if max_therapists is None else ordered_names[:max_therapists]
     result = []
-    for name in sorted_therapists[:9]:
+    for name in names:
         rows = sorted(by_therapist.get(name, []), key=lambda r: r["start_at"])
         for i, row in enumerate(rows, 1):
             row["appt_num"] = i
             del row["start_at"]
         result.append({"name": name, "appointments": rows})
-    while len(result) < 9:
-        result.append({"name": "", "appointments": []})
+    if max_therapists is not None:
+        while len(result) < max_therapists:
+            result.append({"name": "", "appointments": []})
     return result
+
+
+def _pay_sheet_boxes_from_grid(therapists: List[Dict]) -> List[Dict]:
+    """Paper layout: turns 1, 2, 3… and anything before 10:00 numbered from 9 so it does not use a turn."""
+    boxes = []
+    for th in therapists:
+        in_turn = []
+        out = []
+        for ap in th.get("appointments") or []:
+            tip_val = ap.get("tip") or 0
+            tip_text = ""
+            try:
+                if float(tip_val) > 0:
+                    tip_text = str(int(tip_val)) if float(tip_val) == int(float(tip_val)) else str(tip_val)
+            except (TypeError, ValueError):
+                tip_text = str(tip_val or "")
+            row = {
+                "id": f"{ap.get('booking_id') or ''}:{th.get('name') or ''}",
+                "out_of_turn": bool(ap.get("out_of_turn")),
+                "customer": ap.get("customer_paper") or "",
+                "room": ap.get("room_paper") or "",
+                "time": ap.get("paper_time") or "",
+                "minutes": ap.get("minutes") or "",
+                "tip": tip_text,
+                "extra": ap.get("extra") or "",
+                "pay": ap.get("pay") or 0,
+                "pay_manual": bool(ap.get("pay_manual")),
+            }
+            (out if row["out_of_turn"] else in_turn).append(row)
+        n = 1
+        for row in in_turn:
+            row["turn"] = n
+            n += 1
+        n = 9
+        for row in out:
+            row["turn"] = n
+            n += 1
+        boxes.append({"name": th.get("name") or "", "rows": in_turn + out})
+    while len(boxes) < 9:
+        boxes.append({"name": "", "rows": []})
+    return boxes
+
+
+def _clean_pay_sheet_boxes(raw) -> List[Dict]:
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="Sheet boxes must be a list.")
+    if len(raw) > 24:
+        raise HTTPException(status_code=400, detail="Too many masseuse boxes.")
+    boxes = []
+    for box in raw:
+        if not isinstance(box, dict):
+            continue
+        name = str(box.get("name") or "").strip()[:80]
+        rows_in = box.get("rows") or []
+        if not isinstance(rows_in, list):
+            rows_in = []
+        rows = []
+        for row in rows_in[:40]:
+            if not isinstance(row, dict):
+                continue
+            try:
+                pay = round(float(row.get("pay") or 0), 2)
+            except (TypeError, ValueError):
+                pay = 0.0
+            try:
+                minutes = int(row.get("minutes") or 0)
+            except (TypeError, ValueError):
+                minutes = 0
+            rows.append({
+                "id": str(row.get("id") or "")[:80],
+                "turn": int(row.get("turn") or 0),
+                "out_of_turn": bool(row.get("out_of_turn")),
+                "customer": str(row.get("customer") or "")[:40],
+                "room": str(row.get("room") or "")[:8],
+                "time": str(row.get("time") or "")[:40],
+                "minutes": minutes,
+                "tip": str(row.get("tip") or "")[:12],
+                "extra": str(row.get("extra") or "")[:80],
+                "pay": pay,
+                "pay_manual": bool(row.get("pay_manual")),
+            })
+        boxes.append({"name": name, "rows": rows})
+    return boxes
+
+
+def _period_totals(rows: List) -> Dict:
+    by_name: Dict[str, Dict] = {}
+    saved_dates = []
+    unlocked = []
+    for rec in rows:
+        saved_dates.append(rec.date)
+        if not rec.locked:
+            unlocked.append(rec.date)
+        try:
+            payload = json.loads(rec.sheet_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        for box in payload.get("boxes") or []:
+            name = (box.get("name") or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            slot = by_name.setdefault(key, {"name": name, "pay": 0.0, "tip": 0.0, "turns": 0, "extras": 0})
+            slot["name"] = name
+            for row in box.get("rows") or []:
+                slot["pay"] = round(slot["pay"] + float(row.get("pay") or 0), 2)
+                slot["tip"] = round(slot["tip"] + _sheet_tip_amount(row.get("tip")), 2)
+                if row.get("out_of_turn"):
+                    slot["extras"] += 1
+                elif (row.get("customer") or row.get("time") or row.get("minutes")):
+                    slot["turns"] += 1
+    people = sorted(by_name.values(), key=lambda p: p["name"].lower())
+    return {
+        "people": people,
+        "pay": round(sum(p["pay"] for p in people), 2),
+        "tip": round(sum(p["tip"] for p in people), 2),
+        "saved_dates": saved_dates,
+        "unlocked_dates": unlocked,
+    }
 
 
 @app.get("/api/day/grid")
@@ -3832,6 +4637,110 @@ async def get_day_grid(
     pay_rates = {r.service_key.lower(): float(r.pay_amount) for r in db.query(ServicePayRate).all()}
     therapists = _build_day_grid(date, db, current_service, pay_rates)
     return {"date": date, "therapists": therapists}
+
+
+def _pay_sheet_response(date: str, boxes: List[Dict], saved: bool, locked: bool, updated_at: Optional[str] = None) -> Dict:
+    return {
+        "date": date,
+        "saved": saved,
+        "locked": locked,
+        "updated_at": updated_at,
+        "pay_rules": PAY_SHEET_RULES,
+        "boxes": boxes,
+    }
+
+
+@app.get("/api/day/pay-sheet")
+async def get_pay_sheet(
+    date: str = Query(..., description="Date YYYY-MM-DD"),
+    source: str = Query("auto", description="auto uses the saved sheet; calendar rebuilds from bookings"),
+    db: Session = Depends(get_db),
+):
+    """Daily pay sheet. A saved sheet is kept even when the calendar or Square changes."""
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date. Use YYYY-MM-DD")
+    if source != "calendar":
+        rec = db.query(PaySheetDay).filter(PaySheetDay.date == date).first()
+        if rec:
+            try:
+                payload = json.loads(rec.sheet_json or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            updated = rec.updated_at.isoformat() if rec.updated_at else None
+            return _pay_sheet_response(date, payload.get("boxes") or [], True, bool(rec.locked), updated)
+    current_service = get_square_service()
+    pay_rates = {r.service_key.lower(): float(r.pay_amount) for r in db.query(ServicePayRate).all()}
+    therapists = _build_day_grid(date, db, current_service, pay_rates, max_therapists=None)
+    boxes = _pay_sheet_boxes_from_grid(therapists)
+    return _pay_sheet_response(date, boxes, False, False)
+
+
+@app.put("/api/day/pay-sheet")
+async def save_pay_sheet(
+    date: str = Query(..., description="Date YYYY-MM-DD"),
+    body: Dict = Body(...),
+    db: Session = Depends(get_db),
+):
+    """Save the pay sheet for this day. Unlock by sending locked=false."""
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date. Use YYYY-MM-DD")
+    locked = bool(body.get("locked"))
+    boxes = _clean_pay_sheet_boxes(body.get("boxes"))
+    rec = db.query(PaySheetDay).filter(PaySheetDay.date == date).first()
+    if rec and rec.locked and locked:
+        raise HTTPException(status_code=403, detail="This pay sheet is locked. Unlock it to change it.")
+    payload = json.dumps({"boxes": boxes})
+    if rec:
+        rec.sheet_json = payload
+        rec.locked = locked
+        rec.updated_at = datetime.now()
+    else:
+        rec = PaySheetDay(date=date, locked=locked, sheet_json=payload)
+        db.add(rec)
+    db.commit()
+    updated = rec.updated_at.isoformat() if rec.updated_at else None
+    return _pay_sheet_response(date, boxes, True, locked, updated)
+
+
+@app.get("/api/pay-sheet/period")
+async def pay_sheet_period(
+    start: str = Query(..., description="Start date YYYY-MM-DD"),
+    end: str = Query(..., description="End date YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+):
+    """Add up saved pay sheets between two dates. Days that were never saved are listed, not guessed."""
+    try:
+        start_d = datetime.strptime(start, "%Y-%m-%d").date()
+        end_d = datetime.strptime(end, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date. Use YYYY-MM-DD")
+    if end_d < start_d:
+        raise HTTPException(status_code=400, detail="End date is before the start date.")
+    if (end_d - start_d).days > 62:
+        raise HTTPException(status_code=400, detail="Pick a range of 62 days or less.")
+    recs = (
+        db.query(PaySheetDay)
+        .filter(PaySheetDay.date >= start, PaySheetDay.date <= end)
+        .order_by(PaySheetDay.date)
+        .all()
+    )
+    totals = _period_totals(recs)
+    saved = set(totals["saved_dates"])
+    missing = []
+    d = start_d
+    while d <= end_d:
+        key = d.isoformat()
+        if key not in saved:
+            missing.append(key)
+        d += timedelta(days=1)
+    totals["missing_dates"] = missing
+    totals["start"] = start
+    totals["end"] = end
+    return totals
 
 
 # ---------- Services / Pay setup (for provider pay per service) ----------
@@ -4014,6 +4923,48 @@ async def import_services_csv(file: UploadFile = None, db: Session = Depends(get
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid CSV: {e}")
+
+
+@app.get("/api/google-reviews")
+def get_google_reviews():
+    """Checkout lookup index: reviewer name key → stars, comment, owner reply."""
+    data = google_reviews_mod.load_store()
+    if not data.get("reviews"):
+        auto = google_reviews_mod.try_import_from_downloads()
+        if auto:
+            data = auto
+    return google_reviews_mod.public_index(data)
+
+
+@app.post("/api/google-reviews/import")
+async def import_google_reviews(file: UploadFile = File(...)):
+    """Import Google reviews Excel / Takeout zip / Business Profile JSON or CSV."""
+    if not file or not file.filename:
+        raise HTTPException(status_code=400, detail="No file uploaded")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(raw) > 80 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 80 MB)")
+    recs = google_reviews_mod.parse_upload(file.filename, raw)
+    merged = google_reviews_mod.merge_records(recs)
+    if not merged:
+        raise HTTPException(
+            status_code=400,
+            detail="No reviews found. Use Massage_on_Main_Google_Reviews.xlsx or a Takeout zip / JSON / CSV.",
+        )
+    saved = google_reviews_mod.save_store(merged, file.filename)
+    return google_reviews_mod.public_index(saved)
+
+
+@app.post("/api/google-reviews/unmatch")
+def unmatch_google_review(request: GoogleReviewUnmatchRequest):
+    """Remember that this Square guest is not the reviewer with the same name."""
+    try:
+        saved = google_reviews_mod.save_unmatch(request.customer_id, request.review_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"by_customer": saved}
 
 
 def _customer_hours_yesterday_iso() -> str:

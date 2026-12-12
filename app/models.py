@@ -33,8 +33,11 @@ class BookingOverride(Base):
     date = Column(String, primary_key=True, nullable=False, index=True)  # YYYY-MM-DD; composite PK (booking_id, date)
     therapist_override = Column(String, nullable=True)  # masseuse 1 (or only for single)
     therapist_locked = Column(Boolean, nullable=False, default=False)
+    # True only when the desk chose this masseuse in a dropdown. Auto-fill can lock a name without this.
+    therapist_desk_picked = Column(Boolean, nullable=False, default=False)
     therapist_override_2 = Column(String, nullable=True)  # second masseuse for couple
     therapist_locked_2 = Column(Boolean, nullable=False, default=False)
+    therapist_desk_picked_2 = Column(Boolean, nullable=False, default=False)
     tip_amount = Column(Numeric(10, 2), nullable=True)   # tip for masseuse 1 (or total if split)
     tip_amount_2 = Column(Numeric(10, 2), nullable=True)  # tip for masseuse 2 (couple)
     tip_cash = Column(Boolean, nullable=False, default=False)  # True if tip was paid in cash (checkout flag)
@@ -52,10 +55,20 @@ class BookingOverride(Base):
     luxury_mini_facial_therapist_2 = Column(String, nullable=True)  # Facial Specialist 2 (couple only)
     # Facial+massage (basic 55min, custom 85min): who does the facial part; blank = main therapist does entire package
     facial_specialist = Column(String, nullable=True)  # therapist name who does facial; null = masseuse does all
+    # Facial portion of a facial+massage package: start = facial first, end/null = facial last.
+    facial_at = Column(String, nullable=True)
     # Couple + facial+m massage: only one client gets facial — split calendar/occupancy (02D, Rm 5, or Rm 6)
     couple_02d_single_facial_only = Column(Boolean, nullable=True)
     # When split is on: room for the facial-only portion (drag facial box); null = UNASSIGNED / default (Rm 2 for 02D)
     facial_portion_room = Column(String, nullable=True)
+    # Guest changes rooms partway through: last N minutes occupy room_split_room; the room assignment covers the start.
+    room_split_last_minutes = Column(Integer, nullable=True)
+    room_split_room = Column(String, nullable=True)
+    # One Square booking with two services stacked. null/sequential = one person back to back.
+    # two_rooms = two people, same start, separate rooms. couple = two people in one couples room.
+    square_stack_mode = Column(String, nullable=True)
+    square_stack_room_2 = Column(String, nullable=True)
+    square_stack_prev_room = Column(String, nullable=True)
     # Manager placed this booking in a room the calendar showed as unavailable (explicit acknowledge)
     room_placement_override = Column(Boolean, nullable=False, default=False)
     addon_note = Column(Text, nullable=True)  # e.g. "Add-on: lavender aromatherapy, cupping" from kiosk
@@ -67,6 +80,13 @@ class BookingOverride(Base):
     cancelled_or_noshow = Column(Boolean, nullable=False, default=False)  # True = hide from schedule (cancelled or no-show)
     # Signed minutes added to Square end_at for this app only (+ = longer block, − = shorter). NULL/0 = use Square.
     duration_adjust_minutes = Column(Integer, nullable=True)
+    # Customer arrived after the scheduled start. late_cut: still finish at the scheduled end (shorter service).
+    late_start_at = Column(DateTime(timezone=True), nullable=True)
+    late_cut = Column(Boolean, nullable=False, default=False)
+    # Why the start moved: guest arrived late, or the spa is running behind. Null until the desk picks.
+    late_cause = Column(String, nullable=True)
+    # Customer started before the scheduled start. Finish moves earlier by the same amount (full service).
+    early_start_at = Column(DateTime(timezone=True), nullable=True)
     # Check-in / front desk: second guest (couples) and who is actually receiving massage if not the booker
     checkin_partner_name = Column(Text, nullable=True)
     checkin_massage_recipient = Column(Text, nullable=True)
@@ -146,6 +166,17 @@ class CalendarScreenshot(Base):
     calendar_date = Column(String, nullable=False, index=True)  # YYYY-MM-DD the grid was showing
     captured_at = Column(String, nullable=False)  # ISO UTC when the screenshot was taken
     filename = Column(String, nullable=False)  # file name under calendar_screenshots/
+
+
+class PaySheetDay(Base):
+    """Wife's daily pay sheet. Saved on its own so it can differ from Square and the calendar."""
+
+    __tablename__ = "pay_sheet_days"
+
+    date = Column(String, primary_key=True)  # YYYY-MM-DD
+    locked = Column(Boolean, nullable=False, default=False)
+    sheet_json = Column(Text, nullable=False)  # {boxes: [{name, rows: [...]}]}
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
 class CustomerHoursDailySnapshot(Base):

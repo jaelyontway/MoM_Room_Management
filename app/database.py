@@ -63,6 +63,8 @@ def migrate_booking_overrides():
         cols = [
             ("therapist_override_2", "TEXT"),
             ("therapist_locked_2", "BOOLEAN DEFAULT 0"),
+            ("therapist_desk_picked", "BOOLEAN DEFAULT 0"),
+            ("therapist_desk_picked_2", "BOOLEAN DEFAULT 0"),
             ("tip_amount_2", "NUMERIC(10,2)"),
             ("tip_split_evenly", "BOOLEAN DEFAULT 0"),
             ("arrived_at_1", "DATETIME"),
@@ -84,8 +86,18 @@ def migrate_booking_overrides():
             ("couple_02d_single_facial_only", "BOOLEAN"),
             ("room_placement_override", "BOOLEAN DEFAULT 0"),
             ("facial_portion_room", "TEXT"),
+            ("facial_at", "TEXT"),
+            ("room_split_last_minutes", "INTEGER"),
+            ("room_split_room", "TEXT"),
+            ("square_stack_mode", "TEXT"),
+            ("square_stack_room_2", "TEXT"),
+            ("square_stack_prev_room", "TEXT"),
             ("checkin_partner_name", "TEXT"),
             ("checkin_massage_recipient", "TEXT"),
+            ("late_start_at", "DATETIME"),
+            ("late_cut", "BOOLEAN DEFAULT 0"),
+            ("late_cause", "TEXT"),
+            ("early_start_at", "DATETIME"),
         ]
         for col_name, col_type in cols:
             if not _column_exists(conn, "booking_overrides", col_name):

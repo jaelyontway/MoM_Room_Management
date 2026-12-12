@@ -1,5 +1,7 @@
 """Square API service adapter for FastAPI app."""
 import logging
+import re
+from html import unescape
 from typing import List, Dict, Optional, Tuple, Any
 from datetime import datetime, timedelta
 from dateutil import parser, tz as dateutil_tz
@@ -22,6 +24,67 @@ except ImportError as e:
     Config = None
 
 logger = logging.getLogger(__name__)
+
+
+class SquareBookingsUnavailable(Exception):
+    """Square bookings could not be fetched (no network or API error)."""
+
+_GENERIC_VARIATION_NAMES = frozenset({"", "regular", "standard", "default"})
+
+
+def _plain_catalog_text(raw: Any) -> str:
+    if raw is None or isinstance(raw, (dict, list, bool)):
+        return ""
+    s = unescape(str(raw)).replace("\xa0", " ").strip()
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _item_data_name_and_description(item_data: Any) -> Tuple[str, str]:
+    if not item_data:
+        return "", ""
+    if isinstance(item_data, dict):
+        name = item_data.get("name") or ""
+        desc = (
+            item_data.get("description_plaintext")
+            or item_data.get("description")
+            or ""
+        )
+    else:
+        name = getattr(item_data, "name", "") or ""
+        desc = (
+            getattr(item_data, "description_plaintext", None)
+            or getattr(item_data, "description", None)
+            or ""
+        )
+    return _plain_catalog_text(name), _plain_catalog_text(desc)
+
+
+def catalog_display_when_variation_generic(
+    variation_name: str,
+    parent_name: str = "",
+    parent_description: str = "",
+) -> str:
+    """When Square variation is 'Regular', use the catalog item name/description instead.
+
+    Example: variation Regular under item 'Columbus Day $92 special' (description may
+    say 'Columbus Day $92 special for 90 minutes').
+    """
+    v = _plain_catalog_text(variation_name)
+    p = _plain_catalog_text(parent_name)
+    d = _plain_catalog_text(parent_description)
+    if len(d) > 90:
+        d = ""
+    if v.lower() not in _GENERIC_VARIATION_NAMES:
+        return v
+    if d and (p.lower() in d.lower() or "special" in d.lower() or "$" in d):
+        return d
+    if p and p.lower() not in _GENERIC_VARIATION_NAMES:
+        return p
+    if d:
+        return d
+    return v
 
 
 # Display-name corrections for therapists whose Square profile is misspelled.
@@ -76,6 +139,45 @@ def _normalize_created_at(created_at) -> Optional[str]:
         return getattr(created_at, 'isoformat', lambda: str(created_at))()
     s = (str(created_at) if created_at else '').strip()
     return s if s else None
+
+
+_DOLLAR_IN_TEXT_RE = re.compile(r'\$\s*([0-9]+(?:\.[0-9]{1,2})?)')
+
+
+def _parse_dollar_amount_from_text(text: str) -> Optional[float]:
+    """First $amount in a catalog/service label (e.g. Luxury $199)."""
+    if not text:
+        return None
+    m = _DOLLAR_IN_TEXT_RE.search(str(text))
+    if not m:
+        return None
+    try:
+        n = float(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _price_money_to_dollars(pm) -> Optional[float]:
+    if pm is None:
+        return None
+    if isinstance(pm, dict):
+        amt = pm.get('amount')
+    else:
+        amt = getattr(pm, 'amount', None)
+    try:
+        n = float(amt)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return round(n / 100.0, 2)
+
+
+def _variation_id_from_segment(seg) -> str:
+    if isinstance(seg, dict):
+        return (seg.get('service_variation_id') or '').strip()
+    return (getattr(seg, 'service_variation_id', None) or '').strip()
 
 
 def _coerce_square_booking_row(booking):
@@ -153,6 +255,7 @@ class SquareService:
             self.client = None
             self._team_members_cache = {}
             self._catalog_name_cache = {}
+            self._catalog_price_cache = {}
             self._customer_name_cache = {}
             self._customer_phone_cache = {}
             self._customer_visits_cache = {}
@@ -164,6 +267,7 @@ class SquareService:
             self.client = SquareBookingsClient()
             self._team_members_cache = {}
             self._catalog_name_cache = {}
+            self._catalog_price_cache = {}
             self._customer_name_cache = {}
             self._customer_phone_cache = {}
             self._customer_visits_cache = {}
@@ -174,6 +278,7 @@ class SquareService:
             self.client = None
             self._team_members_cache = {}
             self._catalog_name_cache = {}
+            self._catalog_price_cache = {}
             self._customer_name_cache = {}
             self._customer_phone_cache = {}
             self._customer_visits_cache = {}
@@ -533,6 +638,38 @@ class SquareService:
             pass
         return ''
     
+    def _segment_duration_minutes(self, segment) -> int:
+        if isinstance(segment, dict):
+            return int(segment.get('duration_minutes') or 0)
+        return int(getattr(segment, 'duration_minutes', 0) or 0)
+
+    def _segment_service_label(self, segment) -> str:
+        if isinstance(segment, dict):
+            name = (segment.get('service_variation_name') or '').strip()
+            variation_id = (segment.get('service_variation_id') or '').strip()
+        else:
+            name = (getattr(segment, 'service_variation_name', None) or '').strip()
+            variation_id = (getattr(segment, 'service_variation_id', None) or '').strip()
+        if name and name.strip().lower() not in _GENERIC_VARIATION_NAMES:
+            return name
+        if variation_id:
+            looked = self._get_service_name_from_catalog(variation_id)
+            if looked:
+                return looked
+        return name or 'Massage'
+
+    def square_service_parts(self, segments, *, allow_catalog: bool = True) -> list:
+        """Non-addon segments on one Square booking. Two or more means the block may be two people."""
+        parts = []
+        for seg in segments or []:
+            if self._segment_is_time_neutral_addon(seg, segments, allow_catalog=allow_catalog):
+                continue
+            mins = self._segment_duration_minutes(seg)
+            if mins <= 0:
+                continue
+            parts.append({'name': self._segment_service_label(seg), 'minutes': mins})
+        return parts if len(parts) >= 2 else []
+
     def get_service_name(self, booking: Dict) -> str:
         """Extract service name(s) from booking. Returns all services if multiple."""
         # Handle both dict and Square SDK object formats
@@ -566,8 +703,8 @@ class SquareService:
             
             logger.debug(f"[SERVICE NAME] Segment {segment_idx} has service_variation_name: '{service_name}', service_variation_id: '{service_variation_id}'")
             
-            # When segment says "Regular", look up catalog so we can use parent item name (e.g. "Luxury $199")
-            if service_name and (service_name.strip().lower() != 'regular' or not service_variation_id):
+            # When segment says "Regular", look up catalog parent/description (Luxury, Columbus Day special, …)
+            if service_name and (service_name.strip().lower() not in _GENERIC_VARIATION_NAMES or not service_variation_id):
                 logger.debug(f"[SERVICE NAME] ✓ Found service name directly from segment {segment_idx}: {service_name}")
                 service_names.append(service_name)
             elif service_variation_id:
@@ -598,13 +735,57 @@ class SquareService:
             logger.info(f"[SERVICE NAME] Multiple services ({len(service_names)}): {combined}")
             return combined
     
+    def _remember_catalog_variation_price(self, variation_id: str, item_variation_data, parent_item_name: Optional[str] = None) -> None:
+        if not variation_id:
+            return
+        if not hasattr(self, '_catalog_price_cache') or self._catalog_price_cache is None:
+            self._catalog_price_cache = {}
+        if variation_id in self._catalog_price_cache:
+            return
+        if isinstance(item_variation_data, dict):
+            pm = item_variation_data.get('price_money')
+            var_name = item_variation_data.get('name', '') or ''
+        else:
+            pm = getattr(item_variation_data, 'price_money', None) if item_variation_data is not None else None
+            var_name = (getattr(item_variation_data, 'name', '') or '') if item_variation_data is not None else ''
+        dollars = _price_money_to_dollars(pm)
+        if dollars is None:
+            dollars = _parse_dollar_amount_from_text(parent_item_name or '') or _parse_dollar_amount_from_text(var_name)
+        if dollars is not None:
+            self._catalog_price_cache[variation_id] = dollars
+
+    def _get_variation_price(self, variation_id: str) -> Optional[float]:
+        if not variation_id:
+            return None
+        cache = getattr(self, '_catalog_price_cache', None) or {}
+        return cache.get(variation_id)
+
+    def _listed_service_price_for_booking(self, segments, service_name: str, *, allow_catalog: bool) -> Optional[float]:
+        from_label = _parse_dollar_amount_from_text(service_name or '')
+        if from_label is not None:
+            return from_label
+        if not segments:
+            return None
+        seen = set()
+        total = 0.0
+        found = False
+        for seg in segments:
+            vid = _variation_id_from_segment(seg)
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            price = self._get_variation_price(vid)
+            if price is not None:
+                total += price
+                found = True
+        return round(total, 2) if found else None
+
     def _get_service_name_from_catalog(self, variation_id: str) -> str:
         """Lookup service variation name via Catalog API (with cache)."""
         if not self.client or not variation_id:
             logger.debug("Catalog lookup skipped: client or variation_id missing")
             return ""
         
-        # Cache check
         if variation_id in self._catalog_name_cache:
             logger.debug(f"Returning cached service name for {variation_id}: {self._catalog_name_cache[variation_id]}")
             return self._catalog_name_cache[variation_id]
@@ -749,11 +930,13 @@ class SquareService:
                                 item_id = item_variation_data.get('item_id', '')
                             else:
                                 item_id = getattr(item_variation_data, 'item_id', '') or ''
+                            self._remember_catalog_variation_price(variation_id, item_variation_data)
                             
-                            # When variation is "Regular", check parent item name (e.g. "Luxury $199")
-                            # so we show Luxury instead of Regular when there's no second variation
-                            variation_is_regular = (name or '').strip().lower() == 'regular'
-                            parent_item_name = None
+                            # When variation is "Regular", use parent item name/description
+                            # (Luxury $199, Columbus Day $92 special, Eye Spa, …)
+                            variation_is_regular = (name or '').strip().lower() in _GENERIC_VARIATION_NAMES
+                            parent_item_name = ""
+                            parent_item_desc = ""
                             if item_id:
                                 # Look in related objects first
                                 for related_obj in related_objects:
@@ -764,10 +947,7 @@ class SquareService:
                                         else:
                                             item_data = getattr(related_obj, 'item_data', None)
                                         if item_data:
-                                            if isinstance(item_data, dict):
-                                                parent_item_name = item_data.get('name', '')
-                                            else:
-                                                parent_item_name = getattr(item_data, 'name', '') or ''
+                                            parent_item_name, parent_item_desc = _item_data_name_and_description(item_data)
                                         break
                                 if not parent_item_name:
                                     try:
@@ -790,35 +970,20 @@ class SquareService:
                                             else:
                                                 item_data = getattr(item_obj, 'item_data', None)
                                             if item_data:
-                                                if isinstance(item_data, dict):
-                                                    parent_item_name = item_data.get('name', '')
-                                                else:
-                                                    parent_item_name = getattr(item_data, 'name', '') or ''
+                                                parent_item_name, parent_item_desc = _item_data_name_and_description(item_data)
                                     except Exception as e:
                                         logger.debug(f"Could not fetch parent item {item_id}: {e}")
+                            self._remember_catalog_variation_price(variation_id, item_variation_data, parent_item_name)
                             
-                            # Prefer parent item name when variation is "Regular" and parent suggests Luxury
-                            if variation_is_regular and (parent_item_name or '').strip():
-                                parent_lower = parent_item_name.lower()
-                                if 'luxury' in parent_lower or '$199' in parent_item_name:
-                                    self._catalog_name_cache[variation_id] = parent_item_name
-                                    logger.info(f"[SERVICE NAME] Variation 'Regular' -> using parent item name: {parent_item_name}")
-                                    return parent_item_name
-                                # Eye Spa is often variation "Regular" under catalog item "Eye Spa"
-                                if 'eye spa' in parent_lower or ('eye' in parent_lower and 'spa' in parent_lower):
-                                    self._catalog_name_cache[variation_id] = parent_item_name
-                                    logger.info(f"[SERVICE NAME] Variation 'Regular' -> using parent item name (Eye Spa): {parent_item_name}")
-                                    return parent_item_name
-                                # Back Facial (single variation "Regular" under catalog item "Back Facial")
-                                if 'back facial' in parent_lower:
-                                    self._catalog_name_cache[variation_id] = parent_item_name
-                                    logger.info(f"[SERVICE NAME] Variation 'Regular' -> using parent item name (Back Facial): {parent_item_name}")
-                                    return parent_item_name
-                                # Combo / Back Facial Combo — parent item name includes "combo"
-                                if 'combo' in parent_lower:
-                                    self._catalog_name_cache[variation_id] = parent_item_name
-                                    logger.info(f"[SERVICE NAME] Variation 'Regular' -> using parent item name (Combo): {parent_item_name}")
-                                    return parent_item_name
+                            display_name = catalog_display_when_variation_generic(
+                                name, parent_item_name, parent_item_desc
+                            )
+                            if display_name and display_name != (name or "").strip():
+                                self._catalog_name_cache[variation_id] = display_name
+                                logger.info(
+                                    f"[SERVICE NAME] Variation {name!r} -> catalog display: {display_name}"
+                                )
+                                return display_name
                             
                             # No variation name: use parent item name if we have it
                             if not name and parent_item_name:
@@ -1228,6 +1393,10 @@ class SquareService:
                     therapist_2_name = self.get_team_member_name(tid)
                     break
 
+            listed_price = self._listed_service_price_for_booking(
+                segments, service_name or '', allow_catalog=allow_cat
+            )
+
             converted_booking = {
                 'id': booking_id,
                 'start_at': start_dt.isoformat(),
@@ -1242,12 +1411,14 @@ class SquareService:
                 'status': status,
                 'any_available': any_available,
                 'prepayment_amount': prepayment_amount,
+                'service_price': listed_price,
                 'created_at': _normalize_created_at(created_at),
                 'customer_visits': customer_visits,
                 'customer_massage_together_with': customer_massage_together_with,
                 'customer_note': (customer_note or '').strip() or None,
                 'seller_note': (seller_note or '').strip() or None,
                 'booked_by': booked_by,
+                'square_parts': self.square_service_parts(segments, allow_catalog=allow_cat) or None,
             }
 
             if converted_booking.get('created_at') is None:
@@ -1463,6 +1634,7 @@ class SquareService:
         *,
         merged_list: bool = True,
         enrich_bookings: bool = True,
+        raise_on_error: bool = False,
     ) -> Dict[str, List[Dict]]:
         """
         One Square fetch for [start_date, end_date] inclusive (local days), bucketed by local start date.
@@ -1495,14 +1667,16 @@ class SquareService:
             return by_date
         except Exception as e:
             logger.error('Error fetching bookings range from Square: %s', e, exc_info=True)
+            if raise_on_error:
+                raise SquareBookingsUnavailable(str(e)) from e
             return {}
 
-    def get_bookings_for_date(self, date: str) -> List[Dict]:
+    def get_bookings_for_date(self, date: str, *, raise_on_error: bool = False) -> List[Dict]:
         """Single local day; uses one range query (same as multi-day path) for consistency."""
         if not self.client:
             logger.warning('Square API not configured, returning empty list')
             return []
-        m = self.get_bookings_by_local_date_range(date, date)
+        m = self.get_bookings_by_local_date_range(date, date, raise_on_error=raise_on_error)
         out = m.get(date, [])
         logger.info('Fetched %d bookings for %s', len(out), date)
         return out

@@ -6,7 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="theme-color" content="#007bff">
     <title>Spa Room Management Dashboard</title>
-    <link rel="stylesheet" href="/static/style.css?v=163">
+    <link rel="stylesheet" href="/static/style.css?v=256">
 </head>
 <body>
     <div class="container">
@@ -119,6 +119,13 @@
                         <input type="checkbox" id="dayLayoutFreezeCb" data-i18n-aria="dayLayout.freezeAria" aria-label="Lock appointments for the day" />
                         <span class="day-layout-freeze-icon" aria-hidden="true">🔒</span>
                     </label>
+                    <button type="button" id="scratchPadBtn" class="scratch-pad-launch-btn" data-i18n="scratchPad.btn" data-i18n-title="scratchPad.btnTitle" title="Show or hide a movable scratch pad" aria-expanded="false" aria-controls="scratchPad">
+                        <span data-i18n="scratchPad.btn">Pad</span>
+                    </button>
+                    <button type="button" id="roomPhotoImportBtn" class="room-photo-import-btn" data-i18n="roomPhoto.btn" data-i18n-title="roomPhoto.btnTitle" title="Import handwritten rooms from a Square screenshot (choose or paste)" aria-expanded="false" aria-controls="roomPhotoImportModal">
+                        <span data-i18n="roomPhoto.btn">Photo</span>
+                    </button>
+                    <input type="file" id="roomPhotoImportFile" accept="image/png,image/jpeg,image/jpg,image/webp,image/*" hidden>
                     <button id="loadBtn" onclick="loadDay()" data-i18n="btn.load">Load</button>
                     <button id="refreshBtn" onclick="refreshDay()" data-i18n="btn.refresh">Refresh</button>
                     <div class="view-toggle-with-phone-peek">
@@ -138,6 +145,7 @@
                         <span class="lang-toggle-slot">
                             <button type="button" id="langToggleBtn" class="lang-toggle-btn" title="Language" aria-label="Language">EN</button>
                         </span>
+                        <button type="button" id="zhTranslateBtn" class="zh-translate-open-btn" data-i18n="zhBox.btn" data-i18n-title="zhBox.btnTitle" title="Type English or Chinese and translate it" aria-expanded="false" aria-controls="zhTranslateBox">译</button>
                         <div class="header-toolbar-links">
                             <button type="button" id="headerToolbarLinksToggle" class="header-toolbar-links-toggle" aria-expanded="true" aria-controls="headerToolbarLinksPanel" title="Hide report links and API status" aria-label="Hide report links and API status">
                                 <span class="header-toolbar-links-toggle-icon" aria-hidden="true">▼</span>
@@ -148,7 +156,7 @@
                                 <a href="/static/reports.html" class="reports-link" target="_blank" data-i18n="link.masseuseReport">Masseuse report</a>
                                 <a href="/static/customers_hours_report.html" class="reports-link" target="_blank" data-i18n="link.customersHoursReport">Customers & hours</a>
                                 <a href="/static/services_report.html" class="reports-link" target="_blank" data-i18n="link.serviceSummary">Service summary</a>
-                                <a href="/static/grid.html" target="_blank" rel="noopener" class="reports-link" id="dailyGridBtn" data-i18n="link.dailyGrid" data-i18n-title="link.dailyGridTitle" title="Open daily grid sheet by masseuse (3×3)" onclick="openDailyGrid(event)">Daily grid</a>
+                                <a href="/static/grid.html" target="_blank" rel="noopener" class="reports-link" id="dailyGridBtn" data-i18n="link.dailyGrid" data-i18n-title="link.dailyGridTitle" title="Editable pay sheet by masseuse, separate from the calendar" onclick="openDailyGrid(event)">Pay sheet</a>
                                 <a href="/static/services.html" class="reports-link" target="_blank" data-i18n="link.servicesPay">Services & Pay</a>
                                 <a href="/static/checkin.html" class="reports-link" target="_blank" data-i18n="link.checkinKiosk" data-i18n-title="link.checkinKioskTitle" title="Customer check-in kiosk">Check-in</a>
                                 <a href="/static/glossary_en_zh.html" class="reports-link" target="_blank" rel="noopener" data-i18n="link.glossary" data-i18n-title="link.glossaryTitle" title="English–Chinese terms used on dashboard, check-in, and massage menu text">EN ↔ 中文 glossary</a>
@@ -170,6 +178,12 @@
         </header>
         <div id="errorMessage" class="error-message" style="display: none;"></div>
         <div id="noBookingsMessage" class="no-bookings-message" style="display: none;"></div>
+        <div id="squareBlockHint" class="square-block-hint" style="display: none;" hidden>
+            <div class="square-block-hint-inner">
+                <div class="square-block-hint-message"></div>
+                <button type="button" class="square-block-hint-dismiss" data-i18n-title="btn.dismiss" data-i18n-aria="btn.dismiss" title="Dismiss" aria-label="Dismiss">×</button>
+            </div>
+        </div>
         <div id="noRoomsAlertContainer" class="no-rooms-alert no-rooms-alert-collapsed" style="display: none;">
             <div class="no-rooms-alert-header" role="button" tabindex="0" aria-expanded="false" data-i18n-title="noRooms.headerTitle" title="Click to expand or collapse">
                 <span class="no-rooms-alert-title" data-i18n="noRooms.title">Block time on Square (no room / limited rooms)</span>
@@ -206,6 +220,7 @@
             </div>
             <div id="calendarScrollViewport" class="calendar-scroll-viewport">
                 <div id="calendarZoomBar" class="calendar-zoom-bar">
+                    <span id="calendarCustomerCount" class="calendar-customer-count" hidden></span>
                     <span class="calendar-zoom-label" data-i18n="zoom.label">Zoom:</span>
                     <button type="button" id="calendarZoomOut" class="calendar-zoom-btn" data-i18n-title="zoom.outTitle" title="Zoom out (see more)">−</button>
                     <span id="calendarZoomValue" class="calendar-zoom-value">100%</span>
@@ -278,6 +293,11 @@
                         <select id="checkoutTimeSelect" class="checkin-checkout-time-select" data-i18n-title="time.changeTitle" title="Change time"></select>
                         <button type="button" class="checkin-checkout-time-arrow" id="checkoutTimeNext" data-i18n-title="time.nextTitle" data-i18n-aria="time.nextTitle" title="Next (30 min)" aria-label="Next time">›</button>
                         <button type="button" class="checkin-checkout-time-now-btn" id="checkoutTimeNow" data-i18n="time.nowBtn" data-i18n-title="time.nowTitle" data-i18n-aria="time.nowTitle" title="Jump to current time (30-minute slot)" aria-label="Jump to current time">Now</button>
+                    </span>
+                    <span class="checkout-google-reviews-import">
+                        <button type="button" id="checkoutGoogleReviewsBtn" class="checkout-google-reviews-btn" data-i18n="checkout.googleReviewsImport" data-i18n-title="checkout.googleReviewsImportTitle" title="Load Google reviews Excel or Takeout zip">★ Reviews</button>
+                        <input type="file" id="checkoutGoogleReviewsFile" accept=".zip,.json,.csv,.html,.htm,.tsv,.xlsx,.xlsm,application/zip,application/json,text/csv,text/html,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden />
+                        <span id="checkoutGoogleReviewsStatus" class="checkout-google-reviews-status" hidden></span>
                     </span>
                 </div>
             </div>
@@ -392,6 +412,7 @@
                                 <th data-i18n="todayAppts.colLength">Length (min)</th>
                                 <th class="today-appts-col-room" data-i18n="todayAppts.colRoom">Room</th>
                                 <th data-i18n="todayAppts.colCustomer">Customer</th>
+                                <th class="today-appts-col-ori" data-i18n="todayAppts.colOriSqMass">ORI SQ MASS</th>
                                 <th data-i18n="todayAppts.colRequested">Requested masseuse</th>
                                 <th data-i18n="todayAppts.colService">Service (calendar)</th>
                                 <th data-i18n="todayAppts.colNotes">Notes</th>
@@ -558,6 +579,70 @@
         </div>
     </div>
 
+    <div id="roomPhotoImportModal" class="today-appointments-modal room-photo-import-modal" style="display: none;" aria-hidden="true">
+        <div class="today-appointments-backdrop" id="roomPhotoImportBackdrop"></div>
+        <div class="today-appointments-dialog room-photo-import-dialog" role="dialog" aria-modal="true" aria-labelledby="roomPhotoImportTitle">
+            <div class="today-appointments-header">
+                <h2 id="roomPhotoImportTitle" class="today-appointments-title" data-i18n="roomPhoto.modalTitle">Rooms from photo</h2>
+                <button type="button" class="today-appointments-close" id="roomPhotoImportCloseBtn" data-i18n-title="panel.close" title="Close" aria-label="Close">&times;</button>
+            </div>
+            <div class="room-photo-import-body">
+                <p class="room-photo-import-intro" data-i18n="roomPhoto.intro">Paste or choose her Square screenshot with room numbers under each orig masseuse. Matching appointments are pinned in one step — no per-change “are you sure” prompts. Empty orig columns with a number are open / couple-add slots, not new bookings.</p>
+                <div class="room-photo-import-actions">
+                    <button type="button" id="roomPhotoChooseBtn" class="room-photo-choose-btn" data-i18n="roomPhoto.choose">Choose image</button>
+                    <span class="room-photo-paste-hint" data-i18n="roomPhoto.pasteHint">or paste (Ctrl+V)</span>
+                    <label class="room-photo-verify-label">
+                        <input type="checkbox" id="roomPhotoVerifyCb" checked>
+                        <span data-i18n="roomPhoto.verify">Verify on photo</span>
+                    </label>
+                </div>
+                <p id="roomPhotoImportStatus" class="room-photo-import-status" hidden></p>
+                <img id="roomPhotoImportPreview" class="room-photo-import-preview" alt="" hidden>
+                <div id="roomPhotoVerifyStage" class="room-photo-verify-stage" hidden>
+                    <p class="room-photo-verify-hint" data-i18n="roomPhoto.verifyHint">Click an appointment box, then type its room (0–6 or 02C). Empty boxes were not read from the photo — fill those in. Tab goes to the next box.</p>
+                    <div class="room-photo-verify-main">
+                        <div id="roomPhotoAssignList" class="room-photo-assign-list"></div>
+                        <div id="roomPhotoOverlayWrap" class="room-photo-overlay-wrap">
+                            <div id="roomPhotoOverlayInner" class="room-photo-overlay-inner">
+                                <img id="roomPhotoOverlayImg" class="room-photo-overlay-img" alt="">
+                                <div id="roomPhotoTargets" class="room-photo-overlay-layer"></div>
+                                <input id="roomPhotoTypeInput" class="room-photo-type-input" maxlength="4" autocomplete="off" spellcheck="false" inputmode="text" aria-label="Room number">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="room-photo-verify-footer">
+                        <button type="button" id="roomPhotoApproveBtn" class="room-photo-choose-btn" data-i18n="roomPhoto.approve">Approve rooms</button>
+                    </div>
+                </div>
+            </div>
+            <div id="roomPhotoResizeGrip" class="room-photo-resize-grip" title="Drag to resize"></div>
+        </div>
+    </div>
+
+    <div id="roomPhotoReviewDock" class="room-photo-review-dock" style="display: none;" aria-hidden="true">
+        <div class="room-photo-review-header" id="roomPhotoReviewDragHandle">
+            <span class="room-photo-review-title" data-i18n="roomPhoto.reviewTitle">Photo import — review</span>
+            <div class="room-photo-review-header-actions">
+                <button type="button" class="room-photo-review-icon-btn" id="roomPhotoReviewMinBtn" data-i18n-title="panel.minimize" title="Minimize">−</button>
+                <button type="button" class="room-photo-review-icon-btn" id="roomPhotoReviewCloseBtn" data-i18n-title="panel.close" title="Close">×</button>
+            </div>
+        </div>
+        <p id="roomPhotoReviewSummary" class="room-photo-review-summary"></p>
+        <div class="room-photo-review-table-wrap">
+            <table class="room-photo-review-table">
+                <thead>
+                    <tr>
+                        <th data-i18n="roomPhoto.colKind">Kind</th>
+                        <th data-i18n="roomPhoto.colWhen">When</th>
+                        <th data-i18n="roomPhoto.colWho">Who</th>
+                        <th data-i18n="roomPhoto.colRoom">Room</th>
+                    </tr>
+                </thead>
+                <tbody id="roomPhotoReviewList"></tbody>
+            </table>
+        </div>
+    </div>
+
     <div id="calendarScreenshotsModal" class="today-appointments-modal calendar-screenshots-modal" style="display: none;" aria-hidden="true">
         <div class="today-appointments-backdrop" id="calendarScreenshotsBackdrop"></div>
         <div class="today-appointments-dialog calendar-screenshots-dialog" role="dialog" aria-modal="true" aria-labelledby="calendarScreenshotsModalTitle">
@@ -572,6 +657,18 @@
                 <div id="calendarScreenshotsList" class="calendar-screenshots-list" role="list"></div>
             </div>
         </div>
+        </div>
+
+        <div id="scratchPad" class="scratch-pad" style="display: none;" aria-hidden="true">
+            <div class="scratch-pad-header" id="scratchPadDragHandle">
+                <span class="scratch-pad-title" data-i18n="scratchPad.title">Scratch pad</span>
+                <div class="scratch-pad-header-actions">
+                    <button type="button" class="scratch-pad-icon-btn" id="scratchPadClearBtn" data-i18n="scratchPad.clear" data-i18n-title="scratchPad.clearTitle" title="Clear pad">Clear</button>
+                    <button type="button" class="scratch-pad-icon-btn scratch-pad-icon-btn--sq" id="scratchPadMinBtn" data-i18n-title="panel.minimize" title="Minimize">−</button>
+                    <button type="button" class="scratch-pad-icon-btn scratch-pad-icon-btn--sq" id="scratchPadCloseBtn" data-i18n-title="panel.close" title="Close">×</button>
+                </div>
+            </div>
+            <textarea id="scratchPadText" class="scratch-pad-text" rows="8" maxlength="8000" data-i18n-placeholder="scratchPad.placeholder" placeholder="Temporary notes — not saved on a customer"></textarea>
         </div>
 
         <div id="desktopPhoneListFloating" class="desktop-phone-list-floating" style="display: none;" aria-hidden="true">
@@ -615,8 +712,21 @@
         </div>
     </div>
 
+        <div id="zhTranslateBox" class="zh-translate-box" hidden>
+            <div class="zh-translate-box-head">
+                <span class="zh-translate-box-title" data-i18n="zhBox.title">EN ⇄ 中文</span>
+                <button type="button" id="zhTranslateClose" class="zh-translate-close" data-i18n-title="panel.close" title="Close" aria-label="Close">&times;</button>
+            </div>
+            <textarea id="zhTranslateInput" class="zh-translate-input" rows="3" maxlength="500" data-i18n-placeholder="zhBox.placeholder" placeholder="Type here"></textarea>
+            <div id="zhTranslateOut" class="zh-translate-out" aria-live="polite"></div>
+            <div class="zh-translate-actions">
+                <button type="button" id="zhTranslatePlay" class="zh-translate-play" data-i18n-title="zhBox.playTitle" title="Play the translation" aria-label="Play the translation">▶</button>
+                <button type="button" id="zhTranslateCopy" class="zh-translate-copy" data-i18n="zhBox.copy">Copy</button>
+            </div>
+        </div>
+
     <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
-    <script src="/static/i18n.js?v=65"></script>
-    <script src="/static/app.js?v=170"></script>
+    <script src="/static/i18n.js?v=96"></script>
+    <script src="/static/app.js?v=269"></script>
 </body>
 </html>

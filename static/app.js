@@ -21,7 +21,7 @@ function applyTipApiResponseToEvent(bookingId, data, fallback) {
     const patch = {};
     if (data && typeof data === 'object') {
         if (data.tip_amount != null) patch.tip_amount = data.tip_amount;
-        if (data.tip_amount_2 != null) patch.tip_amount_2 = data.tip_amount_2;
+        if (Object.prototype.hasOwnProperty.call(data, 'tip_amount_2')) patch.tip_amount_2 = data.tip_amount_2;
         if (Object.prototype.hasOwnProperty.call(data, 'tip_cash')) patch.tip_cash = !!data.tip_cash;
     }
     if (fallback && typeof fallback === 'object') {
@@ -357,19 +357,498 @@ function setCheckoutDone(dateStr, bookingId, done) {
 function getCheckoutServicesPaidKey(dateStr, bookingId) {
     return CHECKOUT_SERVICES_PAID_KEY_PREFIX + dateStr + '_' + (bookingId || '');
 }
-function isCheckoutServicesPaid(dateStr, bookingId) {
+function isCheckoutServicesPaid(dateStr, bookingId, ev) {
     try {
-        return sessionStorage.getItem(getCheckoutServicesPaidKey(dateStr, bookingId)) === '1';
-    } catch (e) {
-        return false;
-    }
+        const raw = sessionStorage.getItem(getCheckoutServicesPaidKey(dateStr, bookingId));
+        if (raw === '1') return true;
+        if (raw === '0') return false;
+    } catch (e) { /* ignore */ }
+    /* Online Square booking (customer) is prepaid — check Services paid unless staff unchecks. Phone / staff bookings stay unchecked. */
+    return customerBookedOnline(ev);
 }
 function setCheckoutServicesPaid(dateStr, bookingId, paid) {
     try {
         const key = getCheckoutServicesPaidKey(dateStr, bookingId);
-        if (paid) sessionStorage.setItem(key, '1');
-        else sessionStorage.removeItem(key);
+        sessionStorage.setItem(key, paid ? '1' : '0');
     } catch (e) { /* ignore */ }
+}
+
+/** Dollars collected / listed for the service (prepayment, catalog price, or $ in the service name). */
+function checkoutServicePaidDollars(ev) {
+    const prepaid = Number(ev && ev.prepayment_amount);
+    if (Number.isFinite(prepaid) && prepaid > 0) return prepaid;
+    const listed = Number(ev && ev.service_price);
+    if (Number.isFinite(listed) && listed > 0) return listed;
+    const text = [ev && ev.display_service, ev && ev.service].filter(Boolean).join(' ');
+    const m = String(text).match(/\$\s*([0-9]+(?:\.[0-9]{1,2})?)/);
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function checkoutServicesPaidAmountHtml(ev) {
+    const n = checkoutServicePaidDollars(ev);
+    if (n == null) return '';
+    const label = Math.abs(n - Math.round(n)) < 0.0001 ? ('$' + String(Math.round(n))) : ('$' + n.toFixed(2));
+    return `<span class="checkout-services-paid-amount">${escapeHtml(label)}</span>`;
+}
+
+/** Google Takeout / Business Profile reviews for checkout (loaded once). */
+let momGoogleReviewsIndex = { count: 0, by_key: {}, imported_at: '', source: '' };
+let momGoogleReviewsLoadPromise = null;
+/** Square customer_id -> { reviewId: true } when that guest is not the reviewer. */
+let momGoogleReviewUnmatched = {};
+
+function momGoogleReviewNameKey(fullName) {
+    let s = String(fullName || '').trim().toLowerCase().replace(/\./g, ' ');
+    try {
+        s = s.replace(/[^\p{L}\p{N}]+/gu, ' ');
+    } catch (e) {
+        s = s.replace(/[^a-z0-9]+/g, ' ');
+    }
+    s = s.replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    const parts = s.split(' ').filter((p) => p && !['jr', 'sr', 'ii', 'iii', 'iv'].includes(p));
+    if (!parts.length) return '';
+    if (parts.length === 1) return parts[0];
+    const last = parts[parts.length - 1];
+    return parts[0] + '|' + last.charAt(0);
+}
+
+function googleReviewCustomerCandidates(customerName) {
+    const raw = String(customerName || '').trim();
+    if (!raw) return [];
+    const parts = raw.split(/\s*(?:&|\/|\band\b|,)\s*/i).map((p) => p.trim()).filter(Boolean);
+    const out = [];
+    [raw, ...parts].forEach((p) => {
+        if (p && !out.includes(p)) out.push(p);
+    });
+    return out;
+}
+
+function momGoogleReviewLastNamesOk(customerName, reviewName) {
+    function partsOf(n) {
+        let s = String(n || '').trim().toLowerCase().replace(/\./g, ' ');
+        try { s = s.replace(/[^\p{L}\p{N}]+/gu, ' '); } catch (e) { s = s.replace(/[^a-z0-9]+/g, ' '); }
+        return s.replace(/\s+/g, ' ').trim().split(' ').filter((p) => p && !['jr', 'sr', 'ii', 'iii', 'iv'].includes(p));
+    }
+    const c = partsOf(customerName);
+    const r = partsOf(reviewName);
+    if (c.length < 2 || r.length < 2) return true;
+    const cl = c[c.length - 1];
+    const rl = r[r.length - 1];
+    if (!cl || !rl || cl.charAt(0) !== rl.charAt(0)) return false;
+    if (cl.length === 1 || rl.length === 1) return true;
+    return cl === rl || cl.startsWith(rl) || rl.startsWith(cl);
+}
+
+function lookupGoogleReviewForCustomer(customerName) {
+    const byKey = (momGoogleReviewsIndex && momGoogleReviewsIndex.by_key) || {};
+    const key = momGoogleReviewNameKey(customerName);
+    if (!key) return null;
+    const hit = byKey[key];
+    if (hit && momGoogleReviewLastNamesOk(customerName, hit.name || '')) return hit;
+    return null;
+}
+
+function googleReviewRecordId(rec) {
+    return String((rec && rec.name) || '') + '|' + String((rec && rec.date) || '') + '|' + String((rec && rec.stars) || '');
+}
+
+function googleReviewSubject(customerOrEv) {
+    if (customerOrEv && typeof customerOrEv === 'object') {
+        return {
+            name: customerOrEv.customer || '',
+            customerId: String(customerOrEv.customer_id || '').trim(),
+        };
+    }
+    return { name: String(customerOrEv || ''), customerId: '' };
+}
+
+function applyGoogleReviewUnmatched(byCustomer) {
+    const next = {};
+    if (byCustomer && typeof byCustomer === 'object') {
+        Object.keys(byCustomer).forEach((cid) => {
+            const ids = byCustomer[cid];
+            if (!Array.isArray(ids)) return;
+            next[cid] = {};
+            ids.forEach((id) => {
+                if (id) next[cid][String(id)] = true;
+            });
+        });
+    }
+    momGoogleReviewUnmatched = next;
+}
+
+function lookupGoogleReviewsForCustomer(customerName) {
+    const seen = new Set();
+    const out = [];
+    googleReviewCustomerCandidates(customerName).forEach((cand) => {
+        const rec = lookupGoogleReviewForCustomer(cand);
+        if (!rec || !rec.stars) return;
+        const id = String(rec.name || '') + '|' + String(rec.date || '') + '|' + String(rec.stars);
+        if (seen.has(id)) return;
+        seen.add(id);
+        out.push(rec);
+    });
+    return out;
+}
+
+async function loadGoogleReviewsIndex() {
+    if (momGoogleReviewsLoadPromise) return momGoogleReviewsLoadPromise;
+    momGoogleReviewsLoadPromise = (async () => {
+        try {
+            const res = await fetch('/api/google-reviews');
+            if (!res.ok) return momGoogleReviewsIndex;
+            const data = await res.json();
+            momGoogleReviewsIndex = data && typeof data === 'object' ? data : momGoogleReviewsIndex;
+        } catch (e) {
+            /* ignore */
+        }
+        return momGoogleReviewsIndex;
+    })();
+    return momGoogleReviewsLoadPromise;
+}
+
+function checkoutGoogleReviewOneStarsHtml(rec, subject) {
+    const n = Math.max(1, Math.min(5, parseInt(rec.stars, 10) || 0));
+    if (!n) return '';
+    const filled = '★'.repeat(n);
+    const empty = '☆'.repeat(5 - n);
+    const dateBit = rec.date ? escapeHtml(String(rec.date)) : '';
+    const who = escapeHtml(String(rec.name || '').trim() || String(subject.name || ''));
+    const comment = rec.comment
+        ? escapeHtml(String(rec.comment)).replace(/\n/g, '<br>')
+        : escapeHtml(uiT('checkout.googleReviewNoText', '(stars only — no written review)'));
+    const reply = rec.reply
+        ? `<div class="checkout-g-review-reply"><span class="checkout-g-review-reply-lab">${escapeHtml(uiT('checkout.googleReviewReply', 'Our reply'))}</span> ${escapeHtml(String(rec.reply)).replace(/\n/g, '<br>')}</div>`
+        : '';
+    const unmatch = subject.customerId
+        ? `<button type="button" class="checkout-g-review-unmatch">${escapeHtml(uiT('checkout.googleReviewNotGuest', 'Not this guest'))}</button>`
+        : '';
+    return (
+        `<span class="checkout-g-review" tabindex="0" aria-label="${n} star Google review">` +
+        `<span class="checkout-g-review-stars">${filled}<span class="checkout-g-review-empty">${empty}</span></span>` +
+        `<span class="checkout-g-review-tip" role="tooltip" data-customer-id="${escapeHtml(subject.customerId)}" data-review-id="${escapeHtml(googleReviewRecordId(rec))}">` +
+        `<span class="checkout-g-review-tip-head">${who} · ${n}/5${dateBit ? ' · ' + dateBit : ''}</span>` +
+        `<span class="checkout-g-review-tip-body">${comment}</span>${reply}${unmatch}` +
+        `</span></span>`
+    );
+}
+
+function checkoutGoogleReviewStarsHtml(customerOrEv) {
+    try {
+        const subject = googleReviewSubject(customerOrEv);
+        let recs = lookupGoogleReviewsForCustomer(subject.name);
+        if (subject.customerId) {
+            const blocked = momGoogleReviewUnmatched[subject.customerId] || {};
+            recs = recs.filter((rec) => !blocked[googleReviewRecordId(rec)]);
+        }
+        if (!recs.length) return '';
+        return recs.map((rec) => checkoutGoogleReviewOneStarsHtml(rec, subject)).join('');
+    } catch (e) {
+        return '';
+    }
+}
+
+function applyGoogleReviewsIndex(data) {
+    if (!data || typeof data !== 'object') return;
+    momGoogleReviewsIndex = data;
+    if (data.unmatched) applyGoogleReviewUnmatched(data.unmatched);
+    momGoogleReviewsLoadPromise = Promise.resolve(data);
+    const lab = document.getElementById('checkoutGoogleReviewsStatus');
+    if (lab) {
+        const n = Number(data.count) || 0;
+        lab.textContent = n
+            ? uiTParams('checkout.googleReviewsLoaded', { n: String(n) }, n + ' Google reviews')
+            : uiT('checkout.googleReviewsNone', 'No Google reviews loaded');
+        lab.hidden = false;
+    }
+}
+
+async function importGoogleReviewsFile(file) {
+    if (!file) return;
+    const status = document.getElementById('checkoutGoogleReviewsStatus');
+    if (status) {
+        status.hidden = false;
+        status.textContent = uiT('checkout.googleReviewsImporting', 'Importing reviews…');
+    }
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+        const res = await fetch('/api/google-reviews/import', { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const det = data.detail;
+            const msg = typeof det === 'string'
+                ? det
+                : (Array.isArray(det) ? det.map((d) => d.msg || d).join('; ') : (res.statusText || 'Import failed'));
+            throw new Error(msg);
+        }
+        applyGoogleReviewsIndex(data);
+        refreshCheckoutGoogleReviewStars();
+    } catch (e) {
+        if (status) status.textContent = 'Reviews: ' + (e.message || e);
+    }
+}
+
+let checkinReviewTipHome = null;
+let checkinReviewTipHideTimer = null;
+
+function placeCheckinGoogleReviewTip(tip, anchorEl) {
+    if (!tip || !anchorEl) return;
+    const panel = anchorEl.closest('.checkin-panel, .checkout-panel');
+    const margin = 8;
+    const gap = 14;
+    const bounds = panel
+        ? panel.getBoundingClientRect()
+        : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight };
+    const anchor = anchorEl.getBoundingClientRect();
+    const maxW = Math.max(160, Math.min(320, bounds.width - margin * 2));
+    const maxH = Math.max(72, Math.min(320, bounds.height - margin * 2));
+    tip.style.width = maxW + 'px';
+    tip.style.maxHeight = maxH + 'px';
+    const h = tip.offsetHeight;
+    const w = tip.offsetWidth;
+    const minL = bounds.left + margin;
+    const maxL = Math.max(minL, bounds.right - margin - w);
+    const minT = bounds.top + margin;
+    const maxT = Math.max(minT, bounds.bottom - margin - h);
+    function overlapsAnchor(left, top) {
+        return left < anchor.right && left + w > anchor.left && top < anchor.bottom && top + h > anchor.top;
+    }
+    function inside(left, top) {
+        return left >= minL - 1 && left <= maxL + 1 && top >= minT - 1 && top <= maxT + 1;
+    }
+    const candidates = [
+        { left: anchor.left, top: anchor.bottom + gap },
+        { left: anchor.left, top: anchor.top - gap - h },
+        { left: anchor.right + gap, top: anchor.top },
+        { left: anchor.left - gap - w, top: anchor.top },
+    ];
+    let chosen = null;
+    for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        if (inside(c.left, c.top) && !overlapsAnchor(c.left, c.top)) {
+            chosen = c;
+            break;
+        }
+    }
+    if (!chosen) {
+        const spaceRight = bounds.right - anchor.right;
+        const spaceLeft = anchor.left - bounds.left;
+        let left = spaceRight >= spaceLeft ? anchor.right + gap : anchor.left - gap - w;
+        let top = anchor.bottom + gap;
+        if (top + h > bounds.bottom - margin) top = anchor.top - gap - h;
+        left = Math.min(maxL, Math.max(minL, left));
+        top = Math.min(maxT, Math.max(minT, top));
+        if (overlapsAnchor(left, top)) {
+            left = spaceRight >= spaceLeft
+                ? Math.min(maxL, anchor.right + gap)
+                : Math.max(minL, anchor.left - gap - w);
+        }
+        chosen = { left, top };
+    }
+    tip.style.left = Math.round(chosen.left) + 'px';
+    tip.style.top = Math.round(chosen.top) + 'px';
+}
+
+function closeCheckinGoogleReviewTip() {
+    if (checkinReviewTipHideTimer) {
+        clearTimeout(checkinReviewTipHideTimer);
+        checkinReviewTipHideTimer = null;
+    }
+    const home = checkinReviewTipHome;
+    checkinReviewTipHome = null;
+    if (!home) return;
+    const tip = home.tip;
+    tip.classList.remove('checkout-g-review-tip--open');
+    tip.style.left = '';
+    tip.style.top = '';
+    tip.style.width = '';
+    tip.style.maxHeight = '';
+    tip.style.visibility = '';
+    if (home.parent && home.parent.isConnected) {
+        if (home.next && home.next.parentNode === home.parent) home.parent.insertBefore(tip, home.next);
+        else home.parent.appendChild(tip);
+    } else {
+        tip.remove();
+    }
+}
+
+function openCheckinGoogleReviewTip(reviewEl) {
+    if (!reviewEl || !reviewEl.isConnected) return;
+    const panel = reviewEl.closest('.checkin-panel, .checkout-panel');
+    if (panel && panel.style.display === 'none') return;
+    let tip = reviewEl.querySelector('.checkout-g-review-tip');
+    if (!tip && checkinReviewTipHome && checkinReviewTipHome.anchor === reviewEl) tip = checkinReviewTipHome.tip;
+    if (!tip) return;
+    if (checkinReviewTipHideTimer) {
+        clearTimeout(checkinReviewTipHideTimer);
+        checkinReviewTipHideTimer = null;
+    }
+    if (checkinReviewTipHome && checkinReviewTipHome.tip !== tip) closeCheckinGoogleReviewTip();
+    if (!checkinReviewTipHome) {
+        checkinReviewTipHome = { tip, parent: tip.parentNode, next: tip.nextSibling, anchor: reviewEl };
+        document.body.appendChild(tip);
+        tip.classList.add('checkout-g-review-tip--open');
+        tip.style.visibility = 'hidden';
+    } else {
+        checkinReviewTipHome.anchor = reviewEl;
+    }
+    placeCheckinGoogleReviewTip(tip, reviewEl);
+    tip.style.visibility = 'visible';
+}
+
+function scheduleCloseCheckinGoogleReviewTip() {
+    if (checkinReviewTipHideTimer) clearTimeout(checkinReviewTipHideTimer);
+    checkinReviewTipHideTimer = setTimeout(() => {
+        checkinReviewTipHideTimer = null;
+        const home = checkinReviewTipHome;
+        if (!home) return;
+        if (home.anchor && home.anchor.matches(':hover')) return;
+        if (home.tip && home.tip.matches(':hover')) return;
+        closeCheckinGoogleReviewTip();
+    }, 140);
+}
+
+function bindCheckinGoogleReviewTip() {
+    if (document.documentElement.dataset.checkinGReviewTipBound) return;
+    document.documentElement.dataset.checkinGReviewTipBound = '1';
+    document.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('.checkout-g-review-unmatch') : null;
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const tip = btn.closest('.checkout-g-review-tip');
+        const customerId = tip && tip.dataset.customerId;
+        const reviewId = tip && tip.dataset.reviewId;
+        if (!customerId || !reviewId || btn.disabled) return;
+        btn.disabled = true;
+        fetch('/api/google-reviews/unmatch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ customer_id: customerId, review_id: reviewId }),
+        }).then(async (res) => {
+            if (!res.ok) throw new Error('save');
+            const data = await res.json();
+            applyGoogleReviewUnmatched(data.by_customer);
+            closeCheckinGoogleReviewTip();
+            refreshCheckoutGoogleReviewStars();
+        }).catch(() => {
+            btn.disabled = false;
+        });
+    });
+    document.addEventListener('mouseover', (e) => {
+        const review = e.target && e.target.closest ? e.target.closest('.checkout-g-review') : null;
+        if (review) {
+            openCheckinGoogleReviewTip(review);
+            return;
+        }
+        if (checkinReviewTipHome && checkinReviewTipHome.tip && checkinReviewTipHome.tip.contains(e.target)) {
+            if (checkinReviewTipHideTimer) {
+                clearTimeout(checkinReviewTipHideTimer);
+                checkinReviewTipHideTimer = null;
+            }
+        }
+    });
+    document.addEventListener('mouseout', (e) => {
+        if (!checkinReviewTipHome) return;
+        const home = checkinReviewTipHome;
+        const to = e.relatedTarget;
+        if (home.anchor && home.anchor.contains(to)) return;
+        if (home.tip && home.tip.contains(to)) return;
+        const fromAnchor = home.anchor && home.anchor.contains(e.target);
+        const fromTip = home.tip && home.tip.contains(e.target);
+        if (fromAnchor || fromTip) scheduleCloseCheckinGoogleReviewTip();
+    });
+    document.addEventListener('focusin', (e) => {
+        const review = e.target && e.target.closest ? e.target.closest('.checkout-g-review') : null;
+        if (review) openCheckinGoogleReviewTip(review);
+    });
+    document.addEventListener('focusout', (e) => {
+        if (!checkinReviewTipHome) return;
+        const to = e.relatedTarget;
+        const home = checkinReviewTipHome;
+        if (home.anchor && home.anchor.contains(to)) return;
+        if (home.tip && home.tip.contains(to)) return;
+        scheduleCloseCheckinGoogleReviewTip();
+    });
+    document.addEventListener('scroll', () => {
+        const home = checkinReviewTipHome;
+        if (!home) return;
+        if (!home.anchor || !home.anchor.isConnected) {
+            closeCheckinGoogleReviewTip();
+            return;
+        }
+        placeCheckinGoogleReviewTip(home.tip, home.anchor);
+    }, true);
+    window.addEventListener('resize', () => {
+        const home = checkinReviewTipHome;
+        if (home && home.anchor && home.anchor.isConnected) placeCheckinGoogleReviewTip(home.tip, home.anchor);
+    });
+    ['checkinPanelList', 'checkoutPanelList', 'calendarGrid', 'customerRequestsBar'].forEach((id) => {
+        const list = document.getElementById(id);
+        if (!list) return;
+        new MutationObserver(() => {
+            if (checkinReviewTipHome && (!checkinReviewTipHome.anchor || !checkinReviewTipHome.anchor.isConnected)) {
+                closeCheckinGoogleReviewTip();
+            }
+        }).observe(list, { childList: true, subtree: true });
+    });
+}
+
+function initGoogleReviewsImport() {
+    bindCheckinGoogleReviewTip();
+    const btn = document.getElementById('checkoutGoogleReviewsBtn');
+    const input = document.getElementById('checkoutGoogleReviewsFile');
+    if (btn && input && !btn.dataset.bound) {
+        btn.dataset.bound = '1';
+        btn.addEventListener('click', () => input.click());
+        input.addEventListener('change', () => {
+            const f = input.files && input.files[0];
+            input.value = '';
+            void importGoogleReviewsFile(f);
+        });
+    }
+    void loadGoogleReviewsIndex().then((data) => {
+        applyGoogleReviewsIndex(data);
+        refreshCheckoutGoogleReviewStars();
+    });
+}
+
+function paintGoogleReviewStarsOnExistingCalendar() {
+    const data = typeof currentData !== 'undefined' ? currentData : null;
+    if (!data || !data.events) return;
+    const byId = {};
+    data.events.forEach((ev) => {
+        if (ev && ev.booking_id) byId[String(ev.booking_id)] = ev;
+    });
+    document.querySelectorAll('.appointment-block[data-booking-id]').forEach((block) => {
+        const ev = byId[String(block.dataset.bookingId || '')];
+        if (!ev) return;
+        const nameEl = block.querySelector('.appointment-headline-name');
+        if (!nameEl) return;
+        nameEl.querySelectorAll('.checkout-g-review').forEach((el) => el.remove());
+        const html = checkoutGoogleReviewStarsHtml(ev);
+        if (html) nameEl.insertAdjacentHTML('beforeend', html);
+    });
+}
+
+function refreshCheckoutGoogleReviewStars() {
+    try { paintGoogleReviewStarsOnExistingCalendar(); } catch (e) { /* ignore */ }
+    const data = typeof currentData !== 'undefined' ? currentData : null;
+    if (data && data.events) {
+        try { renderCustomerRequestsSummary(data.events, data.therapists || []); } catch (e) { /* ignore */ }
+    }
+    try { updateCheckinCheckoutPanels(); } catch (e) { /* ignore */ }
+    if (!data) return;
+    const wrap = document.getElementById('phoneCalendarListWrap');
+    if (wrap && !wrap.hidden) {
+        const checkoutOn = document.getElementById('phoneCalendarCheckoutBtn')?.classList.contains('phone-calendar-view-seg--active');
+        if (checkoutOn) momMountPhoneCalendarListIntoElement(wrap, data, 'checkout');
+    }
+    try { momRefreshDesktopPhoneListMirror(data); } catch (e) { /* ignore */ }
 }
 
 /** Luxury: separate Facial Specialist for last 30 min (tip defaults 90/30 vs masseuse). */
@@ -543,6 +1022,8 @@ const PHYSICAL_ROOM_IDS_CAP = ['0', '1', '2', '3', '4', '5', '6'];
 const CALENDAR_STAFF_COL_PX = 52;
 // Room display order in room view: Rm 0, Rm 2, Rm 1, then 3–6, 02D, UNASSIGNED
 const CALENDAR_ROOM_LIST = ['0', '2', '1', '3', '4', '5', '6', '02D', 'UNASSIGNED'];
+/** Off: 02C stays its own column under Couples. True would hide that column and draw the couple across Rm 0 and Rm 2. */
+const CALENDAR_02C_CENTER_PREVIEW = false;
 /** Top header groups in room view (must cover every column in CALENDAR_ROOM_LIST). */
 const CALENDAR_ROOM_GROUP_SINGLE = new Set(['0', '2', '1', '3', '4']);
 const CALENDAR_ROOM_GROUP_COUPLE = new Set(['5', '6', '02D']);
@@ -562,16 +1043,58 @@ function eventCoupleSingleFacialSplitActive(ev) {
 function coupleSplitFacialStartMs(ev) {
     if (!eventCoupleSingleFacialSplitActive(ev)) return null;
     const fs = new Date(ev.facial_segment_start_at).getTime();
-    const st = new Date(ev.start_at).getTime();
+    const st = calendarLayoutStartMs(ev);
     const en = new Date(ev.end_at).getTime();
     if (!Number.isFinite(fs) || fs <= st || fs >= en) return null;
     return fs;
 }
 
+/** Last N minutes in another room. Null when this booking stays in one room. */
+function appointmentRoomSplitMs(ev) {
+    if (!ev || ev._roomViewSlice) return null;
+    const last = Number(ev.room_split_last_minutes);
+    const dest = String(ev.room_split_room || '').trim();
+    if (!Number.isFinite(last) || last < 15 || !dest || dest === 'ADDON') return null;
+    if (dest === ev.room) return null;
+    const start = calendarLayoutStartMs(ev);
+    const end = eventPhysicalRoomBusyEndMs(ev);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    const split = end - last * 60000;
+    if (split <= start + 60000 || split >= end) return null;
+    return { split, dest, start, end, last };
+}
+
 /** True if ev occupies physical roomId during [slotStartMs, slotEndMs). */
 function eventUsesPhysicalRoomInSlot(ev, slotStartMs, slotEndMs, roomId) {
     if (!ev || ev.room === 'UNASSIGNED' || ev.room === 'ADDON') return false;
-    const start = new Date(ev.start_at).getTime();
+    const stackParts = squareStackParts(ev);
+    if ((ev.square_stack_mode || '').trim() === 'two_rooms' && stackParts.length >= 2) {
+        const stackStart = calendarLayoutStartMs(ev);
+        if (!Number.isFinite(stackStart)) return false;
+        const occupies = (room, minutes) => {
+            const end = stackStart + Number(minutes) * 60000;
+            if (!(slotStartMs < end && slotEndMs > stackStart)) return false;
+            const r = String(room || '').trim();
+            if (!r || r === 'UNASSIGNED' || r === 'ADDON') return false;
+            if (r === '02D') return roomId === '0' || roomId === '2';
+            return r === roomId;
+        };
+        return occupies(ev.room, stackParts[0].minutes) || occupies(ev.square_stack_room_2, stackParts[1].minutes);
+    }
+    const pkgFace = packageFacialWindow(ev);
+    const pkgRoom = (ev.facial_portion_room || '').trim();
+    if (pkgFace && pkgRoom && pkgRoom !== ev.room && pkgRoom !== 'UNASSIGNED' && pkgRoom !== 'ADDON') {
+        const hit = (room, a, b) => {
+            if (!(slotStartMs < b && slotEndMs > a)) return false;
+            if (room === '02D') return roomId === '0' || roomId === '2';
+            return room === roomId;
+        };
+        if (pkgFace.at === 'start') {
+            return hit(pkgRoom, pkgFace.start, pkgFace.split) || hit(ev.room, pkgFace.split, pkgFace.end);
+        }
+        return hit(ev.room, pkgFace.start, pkgFace.split) || hit(pkgRoom, pkgFace.split, pkgFace.end);
+    }
+    const start = calendarLayoutStartMs(ev);
     let busyEnd = eventPhysicalRoomBusyEndMs(ev);
     if (!Number.isFinite(busyEnd)) busyEnd = new Date(ev.end_at).getTime();
     if (start >= slotEndMs || busyEnd <= slotStartMs) return false;
@@ -601,6 +1124,19 @@ function eventUsesPhysicalRoomInSlot(ev, slotStartMs, slotEndMs, roomId) {
             }
             return false;
         }
+    }
+    const rs = appointmentRoomSplitMs(ev);
+    if (rs) {
+        const inFirst = slotStartMs < rs.split && slotEndMs > rs.start;
+        const inRest = slotStartMs < rs.end && slotEndMs > rs.split;
+        if (ev.room === '02D') {
+            if ((roomId === '0' || roomId === '2') && inFirst) return true;
+        } else if (roomId === ev.room && inFirst) {
+            return true;
+        }
+        if (rs.dest === '02D') return (roomId === '0' || roomId === '2') && inRest;
+        if (rs.dest !== 'UNASSIGNED' && roomId === rs.dest && inRest) return true;
+        return false;
     }
     if (ev.room === '02D') return roomId === '0' || roomId === '2';
     return ev.room === roomId;
@@ -862,8 +1398,9 @@ function inferAddonTimeNeutralMinutes(ev) {
         catalogLower.includes('couple');
     const hasRoseScent = massageCtxCatalog && /\brose\b/i.test(catalogLower);
     const hasAroma = hasAromaWord || hasLavenderScent || hasRoseScent;
-    if (hasPain && hasAroma) return 10;
-    if (hasPain || hasAroma) return 5;
+    // Pain relief oil is a Square listing duration. It does not move the massage end.
+    if (hasPain && !hasAroma) return 0;
+    if (hasAroma) return 5;
     let durationMin = 0;
     try {
         const st = new Date(ev.start_at).getTime();
@@ -891,7 +1428,7 @@ function inferAddonTimeNeutralMinutes(ev) {
             const delta = durationMin - advertised;
             if (delta === 5 || delta === 10) return delta;
             if (hasCupping && massageCtx && delta >= 5 && delta <= 60) return delta;
-        } else if (hasCupping && massageCtx && durationMin >= 75) {
+        } else if (hasCupping && massageCtx && durationMin >= 75 && ![60, 90, 120, 150, 180, 240].includes(durationMin)) {
             for (const base of [120, 90, 60]) {
                 if (durationMin > base) {
                     const d = durationMin - base;
@@ -905,12 +1442,21 @@ function inferAddonTimeNeutralMinutes(ev) {
     return 0;
 }
 
-/** Use API neutral when set; otherwise infer (lavender / aromatherapy / title vs block length). Room slices: always 0. */
+/** Use API neutral when set; otherwise infer (lavender / aromatherapy / title vs block length). Room slices: always 0.
+ * A “let them finish” late start lengthens end_at. Those minutes are service time, so inference uses the end before that extension. */
 function effectiveAddonTimeNeutralMinutes(ev) {
     if (!ev || ev._roomViewSlice) return 0;
     const n = Number(ev.addon_time_neutral_minutes) || 0;
     if (n > 0) return n;
-    return inferAddonTimeNeutralMinutes(ev);
+    let target = ev;
+    if (ev.late_start_at && ev.late_cut !== true && ev.start_at && ev.end_at) {
+        const lateMins = Math.round((new Date(ev.late_start_at).getTime() - new Date(ev.start_at).getTime()) / 60000);
+        const endMs = new Date(ev.end_at).getTime();
+        if (lateMins > 0 && Number.isFinite(endMs)) {
+            target = Object.assign({}, ev, { end_at: new Date(endMs - lateMins * 60000).toISOString() });
+        }
+    }
+    return inferAddonTimeNeutralMinutes(target);
 }
 
 /** When Square extends end_at for scent/oil line items, physical room is free at real massage checkout. */
@@ -2366,7 +2912,12 @@ function openStaffingAvailabilityPopover(kind, anchorEl) {
     const inp = document.getElementById('dateInput');
     const ds = inp && inp.value && /^\d{4}-\d{2}-\d{2}$/.test(inp.value) ? inp.value : getTodayLocal();
     root.dataset.staffingPastUnlocked = '';
-    const list = getTherapistsForStaffingPickList();
+    let list = getTherapistsForStaffingPickList();
+    if (kind === 'facial') {
+        FACIAL_DESK_EXTRAS.forEach((extra) => {
+            if (!list.some((n) => String(n).toLowerCase() === extra.toLowerCase())) list.push(extra);
+        });
+    }
     const sel = document.getElementById(kind === 'facial' ? 'facialSpecialistsTodaySelect' : 'masseusesTodaySelect');
     const pickCount = savedStaffPickCountForDate(ds, kind);
     const rawN = sel ? parseInt(sel.value, 10) : NaN;
@@ -2425,7 +2976,7 @@ function openStaffingAvailabilityPopover(kind, anchorEl) {
             }
             const turnAttr = escapeHtml(turnVal);
             const inpTitle = escapeHtml(uiT('staff.availTurnInputTitle', 'Turn number'));
-            const displayName = therapistTurnOrderShortLabel(name, list);
+            const displayName = kind === 'facial' ? facialSpecialistListLabel(name) : therapistTurnOrderShortLabel(name, list);
             const displayEsc = escapeHtml(displayName);
             return (
                 '<div class="staffing-avail-popover-row" data-staff-name="' + escapeHtml(name) + '">' +
@@ -2962,6 +3513,7 @@ function facialMassageSplitMinutes(service, durationMin, bookingType) {
         return [60, Math.max(0, durationMin - 60)];
     }
     if ((lower.includes('basic facial') || lower.includes('facial basic')) && durationMin <= 65) {
+        if (!lower.includes('massage')) return [0, durationMin];
         return [30, Math.max(0, durationMin - 30)];
     }
     if ((lower.includes('custom facial') || lower.includes('facial custom')) && durationMin >= 75 && durationMin <= 105) {
@@ -2986,6 +3538,244 @@ function facialMassageSplitMinutes(service, durationMin, bookingType) {
     }
     const half = Math.floor(durationMin / 2);
     return [half, durationMin - half];
+}
+
+/** Facial window inside one facial+massage package. Facial last unless facial_at is start. */
+function packageFacialWindow(ev) {
+    if (!ev || ev.is_facial_with_massage !== true) return null;
+    if (serviceLooksLikeFacialOnly(ev.service || ev.display_service)) return null;
+    if (String(ev.type || '').toLowerCase() === 'couple') return null;
+    const start = new Date(ev.start_at).getTime();
+    const end = new Date(ev.end_at).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    const dur = Math.max(1, Math.round((end - start) / 60000));
+    const pair = facialMassageSplitMinutes(ev.service, dur, ev.type);
+    const massageMin = pair[0];
+    const facialMin = pair[1];
+    if (massageMin <= 0 || facialMin <= 0) return null;
+    const at = ev.facial_at === 'start' ? 'start' : 'end';
+    const frac = facialMin / (massageMin + facialMin);
+    const split = at === 'start' ? start + (end - start) * frac : end - (end - start) * frac;
+    return { at, start, end, split, facialFrac: frac };
+}
+
+function facialPortionControlHtml(appointment, therapists, canEdit) {
+    if (!appointment || appointment.is_facial_with_massage !== true) return '';
+    if (serviceLooksLikeFacialOnly(appointment.service || appointment.display_service)) return '';
+    const slice = appointment._roomViewSlice || '';
+    if (slice === 'pkg_massage' || slice === 'couple_massage' || slice === 'couple_facial') return '';
+    const at = appointment.facial_at === 'start' ? 'start' : 'end';
+    const selected = (appointment.facial_specialist || '').trim();
+    const whoLabel = selected ? facialSpecialistListLabel(selected) : 'Same person';
+    return `<span class="appt-face-controls">
+        <span class="appt-face-at-row">
+            <button type="button" class="appt-face-at${at !== 'start' ? ' is-on' : ''}" data-at="end" title="Facial at the end" ${!canEdit ? 'disabled' : ''}>Facial last</button>
+            <button type="button" class="appt-face-at${at === 'start' ? ' is-on' : ''}" data-at="start" title="Facial at the start" ${!canEdit ? 'disabled' : ''}>Facial first</button>
+        </span>
+        <button type="button" class="appt-face-who-btn" ${!canEdit ? 'disabled' : ''} title="Who does the facial. Same person means the masseuse does the facial too.">${escapeHtml(whoLabel)}</button>
+    </span>`;
+}
+
+function facialSpecialistListLabel(fullName) {
+    const raw = String(fullName || '').trim();
+    if (raw.toLowerCase().includes('hongxia')) return 'Lynn';
+    return therapistFirstNameOnly(raw) || raw;
+}
+
+/** Lucy does facials and is not in Square yet, so she is not on the masseuse roster. */
+const FACIAL_DESK_EXTRAS = ['Lucy'];
+
+function facialSpecialistChoiceNames() {
+    return ['Hongxia Shaw', 'Lucy'];
+}
+
+function facialDeskIsLuxury(ev) {
+    const s = `${ev && ev.service || ''} ${ev && ev.display_service || ''} ${ev && ev.package_type || ''}`.toLowerCase();
+    return (ev && ev.package_type === 'luxury') || s.includes('luxury');
+}
+
+/** Facial+massage or a luxury package: the facial person belongs on this guest's check-in and check-out. */
+function bookingShowsFacialDesk(ev) {
+    if (!ev || String(ev.type || '').toLowerCase() === 'couple') return false;
+    if (ev.is_facial_with_massage === true) return true;
+    if (facialDeskIsLuxury(ev)) return true;
+    if ((ev.facial_specialist || '').trim()) return true;
+    if ((ev.luxury_mini_facial_therapist || '').trim()) return true;
+    return false;
+}
+
+function facialDeskSpecialist(ev) {
+    if (!ev) return '';
+    if (facialDeskIsLuxury(ev)) return (ev.luxury_mini_facial_therapist || '').trim();
+    return (ev.facial_specialist || '').trim();
+}
+
+/** Rounded facial minutes for one tip: basic 60, custom 90, luxury facial 30. Massage is the rest of the visit. */
+function facialApportionMinutes(ev) {
+    const svc = `${ev && ev.service || ''} ${ev && ev.display_service || ''}`.toLowerCase();
+    const dur = Math.max(0, (ev && getDurationMinutes(ev)) || 0);
+    let facial = 60;
+    if (facialDeskIsLuxury(ev)) facial = 30;
+    else if (svc.includes('custom') && svc.includes('facial')) facial = 90;
+    if (dur > 0) facial = Math.min(facial, dur);
+    const massage = Math.max(0, dur - facial);
+    return { massage, facial, total: massage + facial };
+}
+
+function apportionTipDollars(total, ev) {
+    const mins = facialApportionMinutes(ev);
+    const t = mins.total;
+    const amount = Math.round(Number(total) * 100) / 100;
+    if (!(amount > 0) || !t || mins.facial <= 0) return { masseuse: amount, facial: 0 };
+    const facialAmt = Math.round(amount * mins.facial / t * 100) / 100;
+    const masseuseAmt = Math.round((amount - facialAmt) * 100) / 100;
+    return { masseuse: masseuseAmt, facial: facialAmt };
+}
+
+function checkoutFacialTipState(ev) {
+    const show = bookingShowsFacialDesk(ev);
+    const spec = show ? facialDeskSpecialist(ev) : '';
+    const masseuse = (ev && ev.therapist || '').trim();
+    const different = !!(spec && spec.toLowerCase() !== masseuse.toLowerCase());
+    const has2 = ev && ev.tip_amount_2 != null && ev.tip_amount_2 !== '';
+    let main = '';
+    if (different && has2) main = ev.tip_amount != null ? Number(ev.tip_amount) : '';
+    else if (ev && ev.tip_amount != null && has2) main = Number(ev.tip_amount) + Number(ev.tip_amount_2);
+    else if (ev && ev.tip_amount != null) main = Number(ev.tip_amount);
+    const facial = different && has2 ? Number(ev.tip_amount_2) : '';
+    return { show, spec, different, main, facial };
+}
+
+function facialDeskSelectHtml(ev) {
+    if (!bookingShowsFacialDesk(ev)) return '';
+    const current = facialDeskSpecialist(ev);
+    const names = facialSpecialistChoiceNames().slice();
+    if (current && !names.some((n) => n.toLowerCase() === current.toLowerCase())) names.push(current);
+    const opts = [`<option value="">Same person</option>`].concat(names.map((n) => {
+        const sel = n.toLowerCase() === current.toLowerCase() ? ' selected' : '';
+        return `<option value="${escapeHtml(n)}"${sel}>${escapeHtml(facialSpecialistListLabel(n))}</option>`;
+    })).join('');
+    return `<div class="checkin-checkout-row-srm checkin-facial-srm"><label>Facial</label><select class="checkin-facial-select" data-booking-id="${escapeHtml(ev.booking_id)}">${opts}</select></div>`;
+}
+
+function checkoutTipLinesHtml(ev, tipPh, cashLbl, phone, extras) {
+    const st = checkoutFacialTipState(ev);
+    const tipCash = ev.tip_cash === true;
+    const phoneCls = phone ? ' phone-checkout-tip-line' : '';
+    const bid = escapeHtml(ev.booking_id);
+    const mainVal = st.main === '' || st.main == null ? '' : st.main;
+    const masseuseHtml = extras && extras.masseuseHtml ? extras.masseuseHtml : '';
+    let html = `<div class="checkout-tip-line${phoneCls}">
+        <label class="checkout-tip-dollar" aria-hidden="true">$</label>
+        <input type="number" min="0" step="0.01" class="checkout-tip-input" data-booking-id="${bid}" value="${mainVal}" placeholder="${tipPh}" />
+        <label class="checkout-tip-cash-label"><input type="checkbox" class="checkout-tip-cash-cb" data-booking-id="${bid}" ${tipCash ? 'checked' : ''} /> ${cashLbl}</label>
+        ${masseuseHtml}
+    </div>`;
+    if (!st.different) return html;
+    const mins = facialApportionMinutes(ev);
+    const title = escapeHtml(`Split one tip by time: ${mins.massage} min massage, ${mins.facial} min facial`);
+    const faceVal = st.facial === '' || st.facial == null ? '' : st.facial;
+    const facialHtml = extras && extras.facialHtml ? extras.facialHtml : '';
+    html += `<div class="checkout-tip-line checkout-tip-line--facial${phoneCls}">
+        <label class="checkout-tip-dollar" aria-hidden="true">$</label>
+        <input type="number" min="0" step="0.01" class="checkout-tip-facial-input" data-booking-id="${bid}" value="${faceVal}" placeholder="${tipPh}" />
+        <button type="button" class="checkout-tip-split-btn" data-booking-id="${bid}" title="${title}">Split</button>
+        ${facialHtml || `<span class="checkout-tip-who">${escapeHtml(facialSpecialistListLabel(st.spec))}</span>`}
+    </div>`;
+    return html;
+}
+
+function formatTipInputValue(n) {
+    const x = Math.round(Number(n) * 100) / 100;
+    if (!Number.isFinite(x)) return '';
+    return String(x);
+}
+
+async function saveFacialDeskSpecialist(ev, name) {
+    const date = document.getElementById('dateInput')?.value;
+    if (!date || !ev || !ev.booking_id) return;
+    const therapist = String(name || '').trim() || null;
+    try {
+        let res;
+        if (facialDeskIsLuxury(ev)) {
+            res = await fetch('/api/booking/luxury-mini-facial', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    booking_id: ev.booking_id,
+                    date,
+                    done: ev.luxury_mini_facial_done === true,
+                    therapist,
+                    separate_specialist: !!therapist,
+                }),
+            });
+            if (res.ok) {
+                patchEventInCurrentData(ev.booking_id, {
+                    luxury_mini_facial_therapist: therapist,
+                    luxury_separate_mini_facial: !!therapist,
+                });
+            }
+        } else {
+            res = await fetch('/api/booking/facial-specialist', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ booking_id: ev.booking_id, date, therapist }),
+            });
+            if (res.ok) patchEventInCurrentData(ev.booking_id, { facial_specialist: therapist });
+        }
+        if (res && res.ok) {
+            if (typeof momPaintCalendarKeepingPlace === 'function') momPaintCalendarKeepingPlace();
+            updateCheckinCheckoutPanels();
+            if (typeof momRefreshDesktopPhoneListMirror === 'function') momRefreshDesktopPhoneListMirror();
+        }
+    } catch (e) { console.error(e); }
+}
+
+function bindFacialDeskSelects(root) {
+    if (!root) return;
+    root.querySelectorAll('.checkin-facial-select').forEach((sel) => {
+        if (sel.dataset.facialBound === '1') return;
+        sel.dataset.facialBound = '1';
+        sel.addEventListener('change', () => {
+            const bid = sel.dataset.bookingId;
+            const ev = (currentData && currentData.events || []).find((e) => e.booking_id === bid);
+            if (ev) void saveFacialDeskSpecialist(ev, sel.value);
+        });
+    });
+}
+
+function closeFacialWhoMenus() {
+    document.querySelectorAll('.appt-face-who-menu').forEach((el) => el.remove());
+}
+
+function packageFacialMarkHtml(appointment, controlHtml) {
+    if (!appointment) return '';
+    const slice = appointment._roomViewSlice || '';
+    if (slice === 'pkg_massage' || slice === 'couple_massage' || slice === 'couple_facial') return '';
+    const spec = (appointment.facial_specialist || '').trim();
+    const masseuse = (appointment.therapist || '').trim();
+    const who = spec && spec.toLowerCase() !== masseuse.toLowerCase()
+        ? facialSpecialistListLabel(spec)
+        : '';
+    const whoHtml = who ? `<span class="appt-face-who">${escapeHtml(who)}</span>` : '';
+    const controls = controlHtml || '';
+    const face = `<span class="appt-face-mark" title="Facial">☺${whoHtml}</span>`;
+    if (slice === 'pkg_facial') {
+        const started = formatTimeCompactUS(appointment.start_at);
+        const stamp = started ? `<span class="appt-face-time-slot"><span class="appt-face-time" title="Facial starts">${escapeHtml(started)}</span></span>` : '';
+        return `<div class="appt-face-split appt-face-split--all">${stamp}<div class="appt-face-band">${face}${controls}</div></div>`;
+    }
+    const win = packageFacialWindow(appointment);
+    if (!win) return '';
+    const otherRoom = (appointment.facial_portion_room || '').trim();
+    if (otherRoom && otherRoom !== appointment.room && otherRoom !== 'UNASSIGNED' && otherRoom !== 'ADDON') return '';
+    const pct = Math.max(8, Math.min(92, Math.round(win.facialFrac * 100)));
+    const stampLabel = formatTimeCompactUS(new Date(win.split));
+    const stampTitle = win.at === 'start' ? 'Other service starts' : 'Facial starts';
+    const stamp = stampLabel
+        ? `<span class="appt-face-time-slot"><span class="appt-face-time" title="${escapeHtml(stampTitle)}">${escapeHtml(stampLabel)}</span></span>`
+        : '';
+    return `<div class="appt-face-split appt-face-split--${win.at}" style="--face-pct:${pct}%">${stamp}<div class="appt-face-band">${face}${controls}</div><div class="appt-face-dash"></div></div>`;
 }
 
 /** True when the booking looks like facial work only (no massage segment in the title) — e.g. Pranali 6–7, Christie 7–8. */
@@ -3230,9 +4020,89 @@ function calendarTargetRoomHasAvailabilityConflict(ev, targetRoom, events) {
 /**
  * Room view: split couple massage + single facial into two blocks (Rm 5 / 6 / 02D). Facial column = override or Rm 2 (02D) / UNASSIGNED until set.
  */
+function squareStackParts(ev) {
+    const parts = ev && Array.isArray(ev.square_parts) ? ev.square_parts : [];
+    return parts.filter((p) => p && Number(p.minutes) > 0 && (p.name || '').trim());
+}
+
 function roomViewColumnsForEvent(ev) {
     if (!ev) return [];
+    const stackParts = squareStackParts(ev);
+    const stackMode = (ev.square_stack_mode || '').trim();
+    if (stackParts.length >= 2 && stackMode === 'two_rooms') {
+        const startMs = new Date(ev.start_at).getTime();
+        const room2 = (ev.square_stack_room_2 || '').trim() || 'UNASSIGNED';
+        const note = '1 Square entry · 2 people, separate rooms';
+        const first = Object.assign({}, ev, {
+            end_at: new Date(startMs + Number(stackParts[0].minutes) * 60000).toISOString(),
+            service: stackParts[0].name,
+            display_service: stackParts[0].name,
+            _roomViewSlice: 'square_stack_a',
+            _squareStackNote: note,
+        });
+        const second = Object.assign({}, ev, {
+            end_at: new Date(startMs + Number(stackParts[1].minutes) * 60000).toISOString(),
+            service: stackParts[1].name,
+            display_service: stackParts[1].name,
+            room: room2,
+            _displayRoomForCalendar: room2,
+            therapist: (ev.therapist_2 || '').trim(),
+            original_therapist: (ev.therapist_2 || '').trim(),
+            seller_note: '',
+            customer_note: '',
+            addon_note: '',
+            _roomViewSlice: 'square_stack_b',
+            _squareStackNote: note,
+        });
+        return [
+            { appointment: first, column: ev.room || 'UNASSIGNED' },
+            { appointment: second, column: room2 },
+        ];
+    }
+    if (stackParts.length >= 2 && stackMode === 'couple') {
+        const copy = Object.assign({}, ev, {
+            type: 'couple',
+            _squareStackNote: '1 Square entry · 2 people, couples room',
+        });
+        return [{ appointment: copy, column: copy.room || 'UNASSIGNED' }];
+    }
+    if (stackParts.length >= 2) {
+        ev._squareStackNote = '1 Square entry · back to back';
+    }
     if (ev.room === 'UNASSIGNED') return [{ appointment: ev, column: 'UNASSIGNED' }];
+    const pkgFace = packageFacialWindow(ev);
+    const pkgRoom = (ev.facial_portion_room || '').trim();
+    if (pkgFace && pkgRoom && pkgRoom !== ev.room && pkgRoom !== 'UNASSIGNED' && pkgRoom !== 'ADDON') {
+        const splitIso = new Date(pkgFace.split).toISOString();
+        const faceWho = (ev.facial_specialist || '').trim();
+        const facialSlice = Object.assign({}, ev, {
+            room: pkgRoom,
+            _displayRoomForCalendar: pkgRoom,
+            therapist: faceWho || ev.therapist,
+            original_therapist: faceWho,
+            seller_note: faceWho ? '' : ev.seller_note,
+            customer_note: faceWho ? '' : ev.customer_note,
+            addon_note: faceWho ? '' : ev.addon_note,
+            service: 'Facial',
+            display_service: 'Facial',
+            _roomViewSlice: 'pkg_facial',
+        });
+        const massageSlice = Object.assign({}, ev, { _roomViewSlice: 'pkg_massage' });
+        if (pkgFace.at === 'start') {
+            facialSlice.end_at = splitIso;
+            massageSlice.start_at = splitIso;
+            return [
+                { appointment: facialSlice, column: pkgRoom },
+                { appointment: massageSlice, column: ev.room },
+            ];
+        }
+        massageSlice.end_at = splitIso;
+        facialSlice.start_at = splitIso;
+        return [
+            { appointment: massageSlice, column: ev.room },
+            { appointment: facialSlice, column: pkgRoom },
+        ];
+    }
     const fsMs = coupleSplitFacialStartMs(ev);
     if (fsMs != null) {
         const coupleRoom = ev.room;
@@ -3258,7 +4128,40 @@ function roomViewColumnsForEvent(ev) {
             { appointment: facial, column: facialColumn },
         ];
     }
+    const rs = appointmentRoomSplitMs(ev);
+    if (rs) {
+        const splitIso = new Date(rs.split).toISOString();
+        const first = Object.assign({}, ev, {
+            end_at: splitIso,
+            _displayRoomForCalendar: ev.room,
+            _roomViewSlice: 'room_split_first',
+        });
+        const rest = Object.assign({}, ev, {
+            start_at: splitIso,
+            early_start_at: null,
+            late_start_at: null,
+            late_cut: null,
+            _displayRoomForCalendar: rs.dest,
+            _roomViewSlice: 'room_split_rest',
+        });
+        return [
+            { appointment: first, column: ev.room },
+            { appointment: rest, column: rs.dest },
+        ];
+    }
     return [{ appointment: ev, column: ev.room }];
+}
+
+/** Room view draws the Unassigned column only when a block would land there. */
+function roomViewHasUnassignedColumn(events) {
+    for (const ev of events || []) {
+        if (!ev || ev.room === 'ADDON') continue;
+        const parts = roomViewColumnsForEvent(ev);
+        for (let i = 0; i < parts.length; i++) {
+            if (parts[i] && parts[i].column === 'UNASSIGNED') return true;
+        }
+    }
+    return false;
 }
 
 /** First grid row: "Single rooms" / "Couples" / "Unassigned" spanning room columns only. */
@@ -3294,12 +4197,18 @@ function appendRoomViewSuperheaderRow(grid, columns) {
     couples.style.gridRow = '1';
     grid.appendChild(couples);
 
+    const timeCol = coupleStart + nCouple;
+    const rightTimeSuper = document.createElement('div');
+    rightTimeSuper.className = 'room-superheader-corner room-superheader-time-right';
+    rightTimeSuper.setAttribute('aria-hidden', 'true');
+    rightTimeSuper.style.gridColumn = `${timeCol} / span 1`;
+    rightTimeSuper.style.gridRow = '1';
+    grid.appendChild(rightTimeSuper);
     if (nUnass > 0) {
-        const unStart = coupleStart + nCouple;
         const un = document.createElement('div');
         un.className = 'room-superheader-group room-superheader-unassigned';
         un.textContent = uiT('calendar.roomGroupUnassigned', 'Unassigned');
-        un.style.gridColumn = `${unStart} / span ${nUnass}`;
+        un.style.gridColumn = `${timeCol + 1} / span ${nUnass}`;
         un.style.gridRow = '1';
         grid.appendChild(un);
     }
@@ -3371,6 +4280,62 @@ function setCalendarZoom(z) {
 function getCalendarSlotHeight() {
     return Math.round(30 * getCalendarZoom());
 }
+
+/** Shrink (or slightly enlarge) appointment card contents so name, service, and chips fit the box height. */
+function fitOneCalendarAppointmentContents(block) {
+    if (!block || !block.classList || block.classList.contains('appointment-block-error')) return;
+    const inner = block.querySelector(':scope > .appointment-block-fit');
+    if (!inner) return;
+    inner.style.transform = 'none';
+    inner.style.width = '';
+    const cs = getComputedStyle(block);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const availW = Math.max(8, block.clientWidth - padX);
+    const availH = Math.max(8, block.clientHeight - padY);
+    const needW = inner.scrollWidth;
+    const needH = inner.scrollHeight;
+    if (availW < 4 || availH < 4 || needW < 1 || needH < 1) return;
+    const minS = availH < 36 ? 0.55 : 0.68;
+    let s = 1;
+    if (needH > availH + 1 || needW > availW + 1) {
+        s = Math.min(availW / needW, availH / needH);
+        s = Math.max(minS, s);
+    } else if (availH >= 72 && needH < availH * 0.78) {
+        s = Math.min(1.1, (availH / needH) * 0.9);
+        s = Math.max(1, s);
+    }
+    if (!Number.isFinite(s) || s <= 0) return;
+    if (Math.abs(s - 1) < 0.03) {
+        inner.style.transform = '';
+        inner.style.width = '';
+        return;
+    }
+    inner.style.transformOrigin = 'top left';
+    inner.style.transform = 'scale(' + s + ')';
+    inner.style.width = (100 / s) + '%';
+}
+
+function fitAllCalendarAppointmentContents() {
+    const grid = document.getElementById('calendarGrid');
+    if (!grid) return;
+    grid.querySelectorAll('.appointment-block').forEach(fitOneCalendarAppointmentContents);
+}
+
+let momApptFitResizeT = 0;
+function scheduleFitAllCalendarAppointmentContents() {
+    if (momApptFitResizeT) clearTimeout(momApptFitResizeT);
+    momApptFitResizeT = setTimeout(() => {
+        momApptFitResizeT = 0;
+        fitAllCalendarAppointmentContents();
+    }, 80);
+}
+
+if (typeof window !== 'undefined' && !window.__momApptFitResizeBound) {
+    window.__momApptFitResizeBound = true;
+    window.addEventListener('resize', scheduleFitAllCalendarAppointmentContents);
+}
+
 function updateCalendarZoomUI() {
     const valEl = document.getElementById('calendarZoomValue');
     if (valEl) valEl.textContent = Math.round(getCalendarZoom() * 100) + '%';
@@ -3497,13 +4462,16 @@ function momPhoneCheckinSrmBlockHtml(apt, sorted, data) {
     function reqCls(slot) {
         const display = effDisp(slot);
         if (!display || isSlotTherapistUnset(display)) return '';
+        const picked = therapistSlotIsDeskPicked(apt, slot) ? ' checkin-therapist-select--picked' : '';
         if (String(apt.type || '').toLowerCase() === 'couple' && slot === 2) {
             const sec = coupleSlot2CustomerRequestedCanonical(apt, therapists, dup, crItems, massageAvailOrdered);
-            return (sec && therapistNamesMatchForCalendar(display, sec, dup)) ? ' checkin-therapist-select--requested' : '';
+            if (sec && therapistNamesMatchForCalendar(display, sec, dup)) return ' checkin-therapist-select--requested';
+            return picked;
         }
-        return checkinTherapistMatchesCustomerRequestHighlight(display, apt, therapists, dup, noteIdx, crItems)
-            ? ' checkin-therapist-select--requested'
-            : '';
+        if (checkinTherapistMatchesCustomerRequestHighlight(display, apt, therapists, dup, noteIdx, crItems)) {
+            return ' checkin-therapist-select--requested';
+        }
+        return picked;
     }
     const opts1 = therapistOptionsFor(therapists, effDisp(1), massageAvailOrdered, true);
     const opts2 = therapistOptionsFor(therapists, effDisp(2), massageAvailOrdered, true);
@@ -3518,7 +4486,7 @@ function momPhoneCheckinSrmBlockHtml(apt, sorted, data) {
             `<div class="checkin-checkout-row-srm"><label>${srm1}</label><select class="checkin-therapist-select${reqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div>` +
             `<div class="checkin-checkout-row-srm"><label>${srm2}</label><select class="checkin-therapist-select${reqCls(2)}" data-booking-id="${bidEsc}" data-slot="2">${opts2}</select></div>`;
     } else {
-        inner = `<div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkin-therapist-select${reqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div>`;
+        inner = `<div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkin-therapist-select${reqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div>${facialDeskSelectHtml(apt)}`;
     }
     return `<div class="phone-cal-srm-row">${inner}</div>`;
 }
@@ -3539,13 +4507,16 @@ function momPhoneCheckoutSrmBlockHtml(ev, sorted, data) {
     function checkoutReqCls(slot) {
         const display = curCk(slot);
         if (!display || isSlotTherapistUnset(display)) return '';
+        const picked = therapistSlotIsDeskPicked(ev, slot) ? ' checkout-therapist-select--picked' : '';
         if (couple && slot === 2) {
             const sec = coupleSlot2CustomerRequestedCanonical(ev, therapists, dupCk, crItemsCk, massageAvailOrderedCk);
-            return (sec && therapistNamesMatchForCalendar(display, sec, dupCk)) ? ' checkout-therapist-select--requested' : '';
+            if (sec && therapistNamesMatchForCalendar(display, sec, dupCk)) return ' checkout-therapist-select--requested';
+            return picked;
         }
-        return checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dupCk, noteIdxCk, crItemsCk)
-            ? ' checkout-therapist-select--requested'
-            : '';
+        if (checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dupCk, noteIdxCk, crItemsCk)) {
+            return ' checkout-therapist-select--requested';
+        }
+        return picked;
     }
     const opts1 = therapistOptionsFor(therapists, curCk(1), massageAvailOrderedCk);
     const opts2 = therapistOptionsFor(therapists, curCk(2), massageAvailOrderedCk);
@@ -3568,7 +4539,7 @@ function momPhoneCheckoutSrmBlockHtml(ev, sorted, data) {
             `<div class="checkout-srm1-inline"><div class="checkin-checkout-row-srm checkout-srm-narrow"><label>${srm1}</label><select class="checkout-therapist-select${checkoutReqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div><div class="checkin-checkout-row-split-min checkin-split-min-checkout-inline"><label>${min1st}</label><input type="number" min="0" step="1" class="checkout-split-min-input" data-booking-id="${bidEsc}" value="${minFirst}" placeholder="${minPh}" /></div></div>` +
             `<div class="checkin-checkout-row-srms checkin-checkout-row-split"><div class="checkout-split-line checkout-split-line-second"><div class="checkin-checkout-row-srm checkout-srm-narrow"><label>${srm2}</label><select class="checkout-therapist-select${checkoutReqCls(2)}" data-booking-id="${bidEsc}" data-slot="2">${opts2}</select></div><button type="button" class="checkout-clear-split-btn" data-booking-id="${bidEsc}" title="${clrTitle}">${clrSplit}</button></div></div>`;
     } else {
-        inner = `<div class="checkin-checkout-row-srm-wrap"><div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkout-therapist-select${checkoutReqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div></div>`;
+        inner = `<div class="checkin-checkout-row-srm-wrap"><div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkout-therapist-select${checkoutReqCls(1)}" data-booking-id="${bidEsc}" data-slot="1">${opts1}</select></div>${facialDeskSelectHtml(ev)}</div>`;
     }
     return `<div class="phone-checkout-srm-wrap" data-duration-min="${durationMin || 60}">${inner}</div>`;
 }
@@ -3602,7 +4573,7 @@ function momBuildPhoneCalendarListInnerHtml(data) {
         const svcRaw = (apt.display_service && apt.display_service.trim()) ? apt.display_service.trim() : (apt.service || '—');
         const svc = escapeHtml(uiCatalogLine(svcRaw));
         const cust = escapeHtml(momPhoneListCustomerLine(apt));
-        const rm = escapeHtml(formatRoomForPanel(apt.room));
+        const rm = circledRoomMarkHtml(apt.room);
         const durMin = getDurationMinutes(apt);
         const durLabel = escapeHtml(formatDurationMinutes(durMin));
         const timeline = momPhoneListRoomTimelineHtml(apt);
@@ -3637,7 +4608,7 @@ function momBuildPhoneCalendarListInnerHtml(data) {
             `<span class="phone-cal-time">${escapeHtml(timeStr)}</span>` +
             `${deco}` +
             `${timeline}` +
-            `<span class="phone-cal-customers">${cust}${vt}</span>` +
+            `<span class="phone-cal-customers">${cust}${vt}${checkoutGoogleReviewStarsHtml(apt)}</span>` +
             `<span class="phone-cal-service">${svc}</span>` +
             `<span class="phone-cal-meta">` +
             `<span class="phone-cal-meta-item"><span class="phone-cal-meta-k">${escapeHtml(uiT('phoneCal.room', 'Room'))}</span> ${rm}</span>` +
@@ -3680,14 +4651,9 @@ function momBuildPhoneCalendarCheckoutListInnerHtml(data) {
         let service = calendarStripPainReliefOilFromServiceLine(uiCatalogLine(rawSvc)).trim() || '—';
         service = escapeHtml(service);
         const duration = escapeHtml(formatDurationMinutes(getDurationMinutes(ev)));
-        const rm = escapeHtml(formatRoomForPanel(ev.room));
+        const rm = circledRoomMarkHtml(ev.room);
         const checkoutDone = dateStr ? isCheckoutDone(dateStr, ev.booking_id) : false;
-        const servicesPaidChecked = dateStr ? isCheckoutServicesPaid(dateStr, ev.booking_id) : false;
-        const tipValNum = (ev.tip_amount != null && ev.tip_amount_2 != null)
-            ? (Number(ev.tip_amount) + Number(ev.tip_amount_2))
-            : (ev.tip_amount != null ? Number(ev.tip_amount) : NaN);
-        const tipValStr = Number.isFinite(tipValNum) ? String(tipValNum) : '';
-        const tipCash = ev.tip_cash === true;
+        const servicesPaidChecked = dateStr ? isCheckoutServicesPaid(dateStr, ev.booking_id, ev) : customerBookedOnline(ev);
         const timeStart = ev.start_at && !Number.isNaN(new Date(ev.start_at).getTime())
             ? formatTimeCompactUS(new Date(ev.start_at))
             : '—';
@@ -3737,10 +4703,8 @@ function momBuildPhoneCalendarCheckoutListInnerHtml(data) {
             `${srmWrap}` +
             `<div class="phone-checkout-card-controls">` +
             `<div class="phone-checkout-out-row"><label class="checkin-checkout-done-label" title="${outTitle}"><input type="checkbox" class="checkout-done-cb" data-booking-id="${bidEsc}" ${checkoutDone ? 'checked' : ''} /> ${outLbl}</label></div>` +
-            `<div class="checkout-services-paid-wrap phone-checkout-paid-wrap"><label class="checkout-services-paid-label" title="${svcPaidTitle}"><input type="checkbox" class="checkout-services-paid-cb" data-booking-id="${bidEsc}" ${servicesPaidChecked ? 'checked' : ''} /><span class="checkout-services-paid-text">${svcPaidLbl}</span></label></div>` +
-            `<div class="checkout-tip-line phone-checkout-tip-line"><label class="checkout-tip-dollar" aria-hidden="true">$</label>` +
-            `<input type="number" min="0" step="0.01" class="checkout-tip-input" data-booking-id="${bidEsc}" value="${escapeHtml(tipValStr)}" placeholder="${tipPh}" />` +
-            `<label class="checkout-tip-cash-label"><input type="checkbox" class="checkout-tip-cash-cb" data-booking-id="${bidEsc}" ${tipCash ? 'checked' : ''} /> ${cashLbl}</label></div>` +
+            `<div class="checkout-services-paid-wrap phone-checkout-paid-wrap"><label class="checkout-services-paid-label" title="${svcPaidTitle}"><input type="checkbox" class="checkout-services-paid-cb" data-booking-id="${bidEsc}" ${servicesPaidChecked ? 'checked' : ''} /><span class="checkout-services-paid-text-col"><span class="checkout-services-paid-text">${svcPaidLbl}</span>${checkoutServicesPaidAmountHtml(ev)}</span></label>${checkoutGoogleReviewStarsHtml(ev)}</div>` +
+            checkoutTipLinesHtml(ev, tipPh, cashLbl, true) +
             `</div></div></div>`
         );
     }).join('');
@@ -3771,6 +4735,9 @@ function momBindPhoneCalendarCheckinBoxes(container) {
             const bid = cb.dataset.bookingId;
             const date = document.getElementById('dateInput')?.value;
             if (!date || !bid) return;
+            momDiscardStaleDayLoads();
+            const evNow = (currentData && currentData.events || []).find((e) => String(e.booking_id) === String(bid));
+            if (evNow) evNow.arrived_at_1 = new Date().toISOString();
             try {
                 const res = await fetch('/api/check-in', {
                     method: 'POST',
@@ -3812,9 +4779,8 @@ function momBindPhoneListTherapistSelects(container) {
                 isReq = checkinTherapistMatchesCustomerRequestHighlight(v, ev, t0, d0, n0, c0);
             }
         }
-        sel.classList.toggle('checkin-therapist-select--requested', isReq);
-        if (isReq) sel.setAttribute('title', uiT('staff.availTurnTipRequestedAria', 'Customer requested this therapist'));
-        else sel.removeAttribute('title');
+        const picked = !isReq && (therapistSlotIsDeskPicked(ev, slot) || sel.dataset.deskPicked === '1');
+        applyTherapistSelectFace(sel, 'checkin', isReq, picked);
     }
     container.querySelectorAll('.checkin-therapist-select').forEach((sel) => {
         const bid = sel.dataset.bookingId;
@@ -3838,19 +4804,33 @@ function momBindPhoneListTherapistSelects(container) {
             const ev = (currentData && currentData.events || []).find((e) => String(e.booking_id) === String(bid));
             const initial = sel.dataset.initialTherapistDisplay || '';
             const newVal = sel.value;
+            sel.dataset.deskPicked = '1';
             syncCheckinReqClass(sel, ev);
             const { therapists: tcf, dup: dcf, noteIdx: nicf, crItems: crcf } = getMomCustomerRequestMatchContext();
             const prompt = therapistChangeConfirmPrompt(initial, newVal, ev, tcf, dcf, nicf, crcf, slot);
-            if (prompt && !confirm(prompt)) {
+            if (prompt && !(await momDeskConfirm(prompt))) {
                 sel.value = initial;
+                delete sel.dataset.deskPicked;
                 syncCheckinReqClass(sel, ev);
                 return;
+            }
+            momDiscardStaleDayLoads();
+            if (ev) {
+                if (slot === 2) {
+                    ev.therapist_2 = newVal;
+                    ev.therapist_locked_2 = true;
+                    ev.therapist_desk_picked_2 = true;
+                } else {
+                    ev.therapist = newVal;
+                    ev.therapist_locked = true;
+                    ev.therapist_desk_picked = true;
+                }
             }
             try {
                 const res = await fetch('/api/therapist', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, slot }),
+                    body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, desk_picked: true, slot }),
                 });
                 if (res.ok) {
                     sel.dataset.initialTherapistDisplay = newVal;
@@ -3890,9 +4870,8 @@ function momBindPhoneCheckoutTherapistExtras(container) {
                 isReq = checkinTherapistMatchesCustomerRequestHighlight(v, ev, t0, d0, n0, c0);
             }
         }
-        sel.classList.toggle('checkout-therapist-select--requested', isReq);
-        if (isReq) sel.setAttribute('title', uiT('staff.availTurnTipRequestedAria', 'Customer requested this therapist'));
-        else sel.removeAttribute('title');
+        const picked = !isReq && (therapistSlotIsDeskPicked(ev, slot) || sel.dataset.deskPicked === '1');
+        applyTherapistSelectFace(sel, 'checkout', isReq, picked);
     }
     container.querySelectorAll('.checkout-therapist-select').forEach((sel) => {
         const bid = sel.dataset.bookingId;
@@ -3916,6 +4895,7 @@ function momBindPhoneCheckoutTherapistExtras(container) {
             const ev = (currentData && currentData.events || []).find((e) => String(e.booking_id) === String(bid));
             const initial = sel.dataset.initialTherapistDisplay || '';
             const newVal = sel.value;
+            sel.dataset.deskPicked = '1';
             syncCoReq(sel, ev);
             const row = sel.closest('.checkin-checkout-row, .phone-checkout-card');
             const isSplitRow = row && row.classList.contains('checkout-row-split');
@@ -3935,16 +4915,29 @@ function momBindPhoneCheckoutTherapistExtras(container) {
             }
             const { therapists: tcf, dup: dcf, noteIdx: nicf, crItems: crcf } = getMomCustomerRequestMatchContext();
             const prompt = therapistChangeConfirmPrompt(initial, newVal, ev, tcf, dcf, nicf, crcf, slot);
-            if (prompt && !confirm(prompt)) {
+            if (prompt && !(await momDeskConfirm(prompt))) {
                 sel.value = initial;
+                delete sel.dataset.deskPicked;
                 syncCoReq(sel, ev);
                 return;
+            }
+            momDiscardStaleDayLoads();
+            if (ev) {
+                if (slot === 2) {
+                    ev.therapist_2 = newVal;
+                    ev.therapist_locked_2 = true;
+                    ev.therapist_desk_picked_2 = true;
+                } else {
+                    ev.therapist = newVal;
+                    ev.therapist_locked = true;
+                    ev.therapist_desk_picked = true;
+                }
             }
             try {
                 const res = await fetch('/api/therapist', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, slot }),
+                    body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, desk_picked: true, slot }),
                 });
                 if (res.ok) loadDay({ soft: true });
                 else syncCoReq(sel, ev);
@@ -4027,6 +5020,7 @@ function momMountPhoneCalendarListIntoElement(el, data, mode) {
         momBindPhoneCalendarListClicks(el);
         momBindPhoneCalendarCheckinBoxes(el);
         momBindPhoneListTherapistSelects(el);
+        bindFacialDeskSelects(el);
     }
     if (window.MOM_I18N && typeof window.MOM_I18N.applyStaticI18n === 'function') {
         window.MOM_I18N.applyStaticI18n();
@@ -4209,6 +5203,1135 @@ function initDesktopPhoneListMirrorPanel() {
             }
         });
     }
+}
+
+const MOM_SCRATCH_PAD_KEY = 'momScratchPad';
+
+function momScratchPadState() {
+    try {
+        const raw = localStorage.getItem(MOM_SCRATCH_PAD_KEY);
+        if (!raw) return {};
+        const j = JSON.parse(raw);
+        return j && typeof j === 'object' ? j : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function momSaveScratchPadState(patch) {
+    try {
+        const next = Object.assign({}, momScratchPadState(), patch || {});
+        localStorage.setItem(MOM_SCRATCH_PAD_KEY, JSON.stringify(next));
+    } catch (e) { /* ignore */ }
+}
+
+function initZhTranslateBox() {
+    const btn = document.getElementById('zhTranslateBtn');
+    const box = document.getElementById('zhTranslateBox');
+    const input = document.getElementById('zhTranslateInput');
+    const out = document.getElementById('zhTranslateOut');
+    const closeBtn = document.getElementById('zhTranslateClose');
+    const copyBtn = document.getElementById('zhTranslateCopy');
+    const playBtn = document.getElementById('zhTranslatePlay');
+    if (!btn || !box || !input || !out || btn.dataset.bound) return;
+    btn.dataset.bound = '1';
+    let timer = null;
+    let seq = 0;
+    let speakTo = 'zh';
+
+    function resetPlayBtn() {
+        if (!playBtn) return;
+        playBtn.classList.remove('zh-translate-play--on');
+        playBtn.textContent = '▶';
+        const title = uiT('zhBox.playTitle', 'Play the translation');
+        playBtn.title = title;
+        playBtn.setAttribute('aria-label', title);
+    }
+
+    function stopSpeak() {
+        try {
+            if (window.speechSynthesis) window.speechSynthesis.cancel();
+        } catch (e) { /* ignore */ }
+        resetPlayBtn();
+    }
+
+    function speakTranslation(text, to) {
+        const synth = window.speechSynthesis;
+        if (!synth || !text) return;
+        let started = false;
+        const start = () => {
+            if (started) return;
+            started = true;
+            try { synth.cancel(); } catch (e) { /* ignore */ }
+            const lang = to === 'en' ? 'en-US' : 'zh-CN';
+            const utter = new SpeechSynthesisUtterance(text);
+            utter.lang = lang;
+            const voices = synth.getVoices() || [];
+            const prefix = to === 'en' ? /^en/i : /^zh/i;
+            const voice = voices.find((v) => prefix.test(v.lang)) || null;
+            if (voice) utter.voice = voice;
+            utter.onend = resetPlayBtn;
+            utter.onerror = resetPlayBtn;
+            if (playBtn) {
+                playBtn.classList.add('zh-translate-play--on');
+                playBtn.textContent = '■';
+                const title = uiT('zhBox.stopTitle', 'Stop');
+                playBtn.title = title;
+                playBtn.setAttribute('aria-label', title);
+            }
+            synth.speak(utter);
+        };
+        if ((synth.getVoices() || []).length) start();
+        else {
+            synth.addEventListener('voiceschanged', start, { once: true });
+            try { synth.getVoices(); } catch (e) { /* ignore */ }
+            setTimeout(start, 400);
+        }
+    }
+    try { if (window.speechSynthesis) window.speechSynthesis.getVoices(); } catch (e) { /* ignore */ }
+
+    function place() {
+        const r = btn.getBoundingClientRect();
+        const width = box.offsetWidth || 280;
+        let left = r.right - width;
+        if (left < 8) left = 8;
+        if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - 8 - width);
+        let top = r.bottom + 6;
+        const h = box.offsetHeight || 180;
+        if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+        box.style.left = Math.round(left) + 'px';
+        box.style.top = Math.round(top) + 'px';
+    }
+
+    function setOut(text, muted) {
+        stopSpeak();
+        out.textContent = text || '';
+        out.classList.toggle('zh-translate-out--muted', !!muted);
+    }
+
+    function run() {
+        const q = String(input.value || '').trim();
+        if (timer) clearTimeout(timer);
+        if (!q) {
+            seq += 1;
+            setOut('', false);
+            return;
+        }
+        const my = ++seq;
+        setOut(uiT('zhBox.working', 'Translating…'), true);
+        timer = setTimeout(async () => {
+            timer = null;
+            try {
+                const res = await fetch('/api/translate-zh?q=' + encodeURIComponent(q));
+                const data = await res.json().catch(() => ({}));
+                if (my !== seq) return;
+                const translated = data && (typeof data.text === 'string' ? data.text : data.zh);
+                if (!res.ok || typeof translated !== 'string') {
+                    setOut(uiT('zhBox.fail', 'Could not translate'), true);
+                    return;
+                }
+                speakTo = data && data.to === 'en' ? 'en' : 'zh';
+                setOut(translated, false);
+            } catch (e) {
+                if (my !== seq) return;
+                setOut(uiT('zhBox.fail', 'Could not translate'), true);
+            }
+        }, 350);
+    }
+
+    function openBox() {
+        box.hidden = false;
+        btn.setAttribute('aria-expanded', 'true');
+        place();
+        input.focus();
+    }
+
+    function closeBox() {
+        stopSpeak();
+        box.hidden = true;
+        btn.setAttribute('aria-expanded', 'false');
+    }
+
+    btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (box.hidden) openBox();
+        else closeBox();
+    });
+    if (closeBtn) closeBtn.addEventListener('click', closeBox);
+    if (playBtn) {
+        playBtn.addEventListener('click', () => {
+            if (playBtn.classList.contains('zh-translate-play--on')) {
+                stopSpeak();
+                return;
+            }
+            const text = (out.textContent || '').trim();
+            if (!text || out.classList.contains('zh-translate-out--muted')) return;
+            speakTranslation(text, speakTo);
+        });
+    }
+    input.addEventListener('input', run);
+    if (copyBtn) {
+        copyBtn.addEventListener('click', async () => {
+            const text = (out.textContent || '').trim();
+            if (!text || out.classList.contains('zh-translate-out--muted')) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                const prev = copyBtn.textContent;
+                copyBtn.textContent = uiT('zhBox.copied', 'Copied');
+                setTimeout(() => { copyBtn.textContent = prev; }, 1200);
+            } catch (e) { /* ignore */ }
+        });
+    }
+    window.addEventListener('resize', () => {
+        if (!box.hidden) place();
+    });
+}
+
+function initScratchStickyPad() {
+    const pad = document.getElementById('scratchPad');
+    const launch = document.getElementById('scratchPadBtn');
+    const handle = document.getElementById('scratchPadDragHandle');
+    const text = document.getElementById('scratchPadText');
+    const clearBtn = document.getElementById('scratchPadClearBtn');
+    const minBtn = document.getElementById('scratchPadMinBtn');
+    const closeBtn = document.getElementById('scratchPadCloseBtn');
+    if (!pad || !launch || pad.dataset.bound === '1') return;
+    pad.dataset.bound = '1';
+
+    function applyGeom(st) {
+        if (typeof st.left === 'number' && Number.isFinite(st.left)) {
+            pad.style.left = `${st.left}px`;
+            pad.style.right = 'auto';
+        } else {
+            pad.style.left = '18px';
+            pad.style.right = 'auto';
+        }
+        if (typeof st.top === 'number' && Number.isFinite(st.top)) {
+            pad.style.top = `${st.top}px`;
+        } else {
+            pad.style.top = '110px';
+        }
+        if (typeof st.width === 'number' && Number.isFinite(st.width)) {
+            pad.style.width = `${st.width}px`;
+        }
+        if (typeof st.height === 'number' && Number.isFinite(st.height) && st.minimized !== true) {
+            pad.style.height = `${st.height}px`;
+        }
+    }
+
+    function persistGeom() {
+        if (pad.style.display !== 'flex') return;
+        const r = pad.getBoundingClientRect();
+        const patch = {
+            left: Math.round(r.left),
+            top: Math.round(r.top),
+            width: Math.round(r.width),
+        };
+        if (!pad.classList.contains('scratch-pad--minimized')) {
+            patch.height = Math.round(r.height);
+        }
+        momSaveScratchPadState(patch);
+    }
+
+    function setOpen(on, opts) {
+        const st = momScratchPadState();
+        pad.style.display = on ? 'flex' : 'none';
+        pad.setAttribute('aria-hidden', on ? 'false' : 'true');
+        launch.setAttribute('aria-expanded', on ? 'true' : 'false');
+        if (on) {
+            applyGeom(st);
+            const minimized = !!(opts && Object.prototype.hasOwnProperty.call(opts, 'minimized')
+                ? opts.minimized
+                : st.minimized);
+            pad.classList.toggle('scratch-pad--minimized', minimized);
+            if (!minimized && opts && opts.focus) {
+                requestAnimationFrame(() => text && text.focus());
+            }
+        }
+        momSaveScratchPadState({ open: !!on, minimized: on ? pad.classList.contains('scratch-pad--minimized') : false });
+    }
+
+    const saved = momScratchPadState();
+    if (typeof saved.text === 'string' && text) text.value = saved.text;
+    if (saved.open) setOpen(true, { minimized: !!saved.minimized });
+
+    let saveTimer = null;
+    text?.addEventListener('input', () => {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => momSaveScratchPadState({ text: text.value }), 200);
+    });
+
+    launch.addEventListener('click', () => {
+        const open = pad.style.display === 'flex';
+        setOpen(!open, { focus: !open });
+        if (!open) persistGeom();
+    });
+    closeBtn?.addEventListener('click', () => setOpen(false));
+    minBtn?.addEventListener('click', () => {
+        const on = pad.classList.toggle('scratch-pad--minimized');
+        momSaveScratchPadState({ minimized: on });
+        persistGeom();
+    });
+    clearBtn?.addEventListener('click', () => {
+        if (!text) return;
+        text.value = '';
+        momSaveScratchPadState({ text: '' });
+        text.focus();
+    });
+
+    [clearBtn, minBtn, closeBtn].forEach((b) => {
+        b?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    });
+
+    let drag = null;
+    handle?.addEventListener('pointerdown', (e) => {
+        if (e.button != null && e.button !== 0) return;
+        if (e.target.closest('.scratch-pad-icon-btn')) return;
+        const r = pad.getBoundingClientRect();
+        drag = { sx: e.clientX, sy: e.clientY, left: r.left, top: r.top };
+        pad.classList.add('scratch-pad--dragging');
+        try { handle.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        e.preventDefault();
+    });
+    handle?.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        let left = drag.left + (e.clientX - drag.sx);
+        let top = drag.top + (e.clientY - drag.sy);
+        const w = pad.offsetWidth || 240;
+        const h = pad.offsetHeight || 80;
+        const maxL = Math.max(8, window.innerWidth - w - 8);
+        const maxT = Math.max(8, window.innerHeight - h - 8);
+        left = Math.min(maxL, Math.max(8, left));
+        top = Math.min(maxT, Math.max(8, top));
+        pad.style.left = `${Math.round(left)}px`;
+        pad.style.top = `${Math.round(top)}px`;
+        pad.style.right = 'auto';
+    });
+    function endDrag() {
+        if (!drag) return;
+        drag = null;
+        pad.classList.remove('scratch-pad--dragging');
+        persistGeom();
+    }
+    handle?.addEventListener('pointerup', endDrag);
+    handle?.addEventListener('pointercancel', endDrag);
+
+    pad.addEventListener('mouseup', () => persistGeom());
+}
+
+let momPhotoVerifyState = null;
+
+function momPhotoVerifyChecked() {
+    const cb = document.getElementById('roomPhotoVerifyCb');
+    return !cb || cb.checked;
+}
+
+function momOpenRoomPhotoImportModal() {
+    const modal = document.getElementById('roomPhotoImportModal');
+    const btn = document.getElementById('roomPhotoImportBtn');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    modal.setAttribute('aria-hidden', 'false');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+}
+
+function momCloseRoomPhotoImportModal() {
+    const modal = document.getElementById('roomPhotoImportModal');
+    const btn = document.getElementById('roomPhotoImportBtn');
+    const dialog = modal && modal.querySelector('.room-photo-import-dialog');
+    if (!modal) return;
+    modal.style.display = 'none';
+    modal.setAttribute('aria-hidden', 'true');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    if (dialog) {
+        dialog.classList.remove('is-verify');
+        dialog.style.width = '';
+        dialog.style.height = '';
+        dialog.style.maxWidth = '';
+        dialog.style.maxHeight = '';
+    }
+    momPhotoVerifyState = null;
+    const typeInp = document.getElementById('roomPhotoTypeInput');
+    if (typeInp) {
+        typeInp.classList.remove('is-on');
+        typeInp.value = '';
+    }
+}
+
+function momPhotoRoomToken(room, raw) {
+    return momPhotoParseTypedRoom(room) || momPhotoParseTypedRoom(raw) || '';
+}
+
+function momPhotoBuildOverlays(data) {
+    const overlays = [];
+    const seen = {};
+    function add(o) {
+        if (!o) return;
+        const roomTok = momPhotoRoomToken(o.room, o.raw);
+        if (!roomTok) return;
+        const t = o.booking_id
+            ? (data.targets || []).find((x) => x.booking_id === o.booking_id)
+            : null;
+        let x0 = Number(o.x0);
+        let y0 = Number(o.y0);
+        let x1 = Number(o.x1);
+        let y1 = Number(o.y1);
+        if (t) {
+            x0 = Number(t.x0);
+            y0 = Number(t.y0);
+            x1 = Number(t.x1);
+            y1 = Number(t.y1);
+        }
+        let cx = Number.isFinite(x0) && Number.isFinite(x1) ? (x0 + x1) / 2 : Number(o.cx);
+        let cy = Number.isFinite(y0) && Number.isFinite(y1) ? y0 + Math.max(8, (y1 - y0) * 0.28) : Number(o.cy);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        const key = `${o.booking_id || ''}|${Math.round(cx)}|${Math.round(cy)}|${roomTok}`;
+        if (seen[key]) return;
+        seen[key] = true;
+        overlays.push({
+            id: o.id || `chip-${overlays.length}`,
+            kind: o.kind || 'pin',
+            room: roomTok,
+            raw: o.raw || '',
+            booking_id: o.booking_id || '',
+            customer: (t && t.customer) || o.customer || '',
+            orig: (t && (t.ori || t.orig)) || o.orig || '',
+            time: (t && t.time) || o.time || '',
+            cx,
+            cy,
+            x0: Number.isFinite(x0) ? x0 : cx - 10,
+            y0: Number.isFinite(y0) ? y0 : cy - 10,
+            x1: Number.isFinite(x1) ? x1 : cx + 10,
+            y1: Number.isFinite(y1) ? y1 : cy + 10,
+        });
+    }
+    (data.overlays || []).forEach(add);
+    (data.applied || []).forEach((a) => add(Object.assign({ id: 'applied-' + a.booking_id, kind: 'pin' }, a)));
+    (data.unchanged || []).forEach((a) => add(Object.assign({ id: 'unch-' + a.booking_id, kind: 'unchanged' }, a)));
+    (data.review || []).forEach((r, i) => {
+        if (['conflict', 'not_on_photo', 'error', 'date_mismatch', 'unmarked'].indexOf(r.kind) >= 0) return;
+        add(Object.assign({ id: 'rev-' + i, raw: r.extra || '' }, r));
+    });
+    overlays.sort((a, b) => String(a.time).localeCompare(String(b.time)) || String(a.orig).localeCompare(String(b.orig)));
+    return overlays;
+}
+
+function momPhotoSeedBoxes(data) {
+    const detected = momPhotoBuildOverlays(data || {});
+    const byBid = {};
+    detected.forEach((o) => {
+        if (o.booking_id && !byBid[o.booking_id]) byBid[o.booking_id] = o;
+    });
+    return (data.targets || []).map((t) => {
+        const hit = byBid[t.booking_id] || null;
+        return {
+            id: 'box-' + (t.booking_id || ''),
+            booking_id: t.booking_id || '',
+            room: hit ? hit.room : '',
+            customer: t.customer || '',
+            orig: t.ori || t.orig || '',
+            time: t.time || '',
+            x0: Number(t.x0),
+            y0: Number(t.y0),
+            x1: Number(t.x1),
+            y1: Number(t.y1),
+        };
+    }).filter((b) => b.booking_id && Number.isFinite(b.x0) && Number.isFinite(b.y0));
+}
+
+function momPhotoFitImage() {
+    const wrap = document.getElementById('roomPhotoOverlayWrap');
+    const img = document.getElementById('roomPhotoOverlayImg');
+    const inner = document.getElementById('roomPhotoOverlayInner');
+    if (!wrap || !img || !img.naturalWidth) return 1;
+    const ww = Math.max(60, wrap.clientWidth - 8);
+    const wh = Math.max(60, wrap.clientHeight - 8);
+    const scale = Math.min(ww / img.naturalWidth, wh / img.naturalHeight);
+    const dw = Math.max(1, Math.floor(img.naturalWidth * scale));
+    const dh = Math.max(1, Math.floor(img.naturalHeight * scale));
+    img.style.width = `${dw}px`;
+    img.style.height = `${dh}px`;
+    if (inner) {
+        inner.style.width = `${dw}px`;
+        inner.style.height = `${dh}px`;
+    }
+    if (momPhotoVerifyState) momPhotoVerifyState.scale = scale;
+    return scale;
+}
+
+function momPhotoDisplayRoom(room) {
+    return roomKeyDisplayLabel(room || '');
+}
+
+function momPhotoParseTypedRoom(raw) {
+    const t = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+    if (!t) return '';
+    if (t === '02C' || t === '02D' || t === '0+2' || t === '2+0' || t === '02') return '02D';
+    if (/^[0-6]$/.test(t)) return t;
+    return null;
+}
+
+let momPhotoLayoutBusy = false;
+function momPhotoLayoutOverlay() {
+    if (momPhotoLayoutBusy) return;
+    const st = momPhotoVerifyState;
+    const img = document.getElementById('roomPhotoOverlayImg');
+    const chipLayer = document.getElementById('roomPhotoChips');
+    const targetLayer = document.getElementById('roomPhotoTargets');
+    if (!st || !img || !targetLayer || !img.naturalWidth) return;
+    momPhotoLayoutBusy = true;
+    try {
+    const scale = momPhotoFitImage();
+    if (chipLayer) chipLayer.innerHTML = '';
+    targetLayer.innerHTML = '';
+    (st.boxes || []).forEach((box) => {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className = 'room-photo-target';
+        if (box.room) el.classList.add('has-room');
+        if (st.selectedId && st.selectedId === box.booking_id) el.classList.add('is-on');
+        el.dataset.bookingId = box.booking_id || '';
+        const w = Math.max(12, (box.x1 - box.x0) * scale);
+        const h = Math.max(12, (box.y1 - box.y0) * scale);
+        el.style.left = `${box.x0 * scale}px`;
+        el.style.top = `${box.y0 * scale}px`;
+        el.style.width = `${w}px`;
+        el.style.height = `${h}px`;
+        const num = document.createElement('span');
+        num.className = 'room-photo-cell-num';
+        num.style.fontSize = `${Math.max(11, Math.min(22, w * 0.5))}px`;
+        num.textContent = box.room ? momPhotoDisplayRoom(box.room) : '';
+        el.appendChild(num);
+        el.title = [box.time, box.orig, (box.customer || '').split(' ')[0]].filter(Boolean).join(' · ');
+        el.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            momPhotoSelectBox(box.booking_id);
+        });
+        targetLayer.appendChild(el);
+    });
+    momPhotoRenderAssignList(st);
+    if (!st.selectedId && (st.boxes || []).length) {
+        const empty = st.boxes.find((b) => !b.room) || st.boxes[0];
+        momPhotoSelectBox(empty.booking_id);
+    } else {
+        momPhotoPlaceTypeInput();
+    }
+    } finally {
+        momPhotoLayoutBusy = false;
+    }
+}
+
+function momPhotoBindChipDrag(chip, overlay, box) {
+    chip.addEventListener('pointerdown', (e) => {
+        if (e.button != null && e.button !== 0) return;
+        e.preventDefault();
+        chip.classList.add('is-dragging');
+        momPhotoSelectBox(overlay.booking_id || '');
+        try { chip.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        const inner = document.getElementById('roomPhotoOverlayInner');
+        const move = (ev) => {
+            const r = inner.getBoundingClientRect();
+            chip.style.left = `${ev.clientX - r.left}px`;
+            chip.style.top = `${ev.clientY - r.top}px`;
+            document.querySelectorAll('.room-photo-target').forEach((t) => t.classList.remove('is-drop'));
+            const hit = momPhotoHitTarget(ev.clientX, ev.clientY);
+            if (hit) hit.classList.add('is-drop');
+        };
+        const up = (ev) => {
+            chip.classList.remove('is-dragging');
+            document.querySelectorAll('.room-photo-target').forEach((t) => t.classList.remove('is-drop'));
+            chip.removeEventListener('pointermove', move);
+            chip.removeEventListener('pointerup', up);
+            chip.removeEventListener('pointercancel', up);
+            const hit = momPhotoHitTarget(ev.clientX, ev.clientY);
+            if (!hit) {
+                momPhotoLayoutOverlay();
+                return;
+            }
+            const bid = hit.dataset.bookingId || '';
+            const st = momPhotoVerifyState;
+            if (!st) return;
+            const tgt = (st.targets || []).find((t) => t.booking_id === bid);
+            (st.overlays || []).forEach((o) => {
+                if (o.id !== overlay.id && o.booking_id === bid) {
+                    o.booking_id = '';
+                    o.customer = '';
+                    o.kind = 'open_slot';
+                }
+            });
+            overlay.booking_id = bid;
+            overlay.customer = tgt ? tgt.customer : overlay.customer;
+            overlay.orig = tgt ? (tgt.ori || tgt.orig) : overlay.orig;
+            overlay.time = tgt ? tgt.time : overlay.time;
+            overlay.kind = 'pin';
+            if (tgt) {
+                overlay.x0 = tgt.x0;
+                overlay.y0 = tgt.y0;
+                overlay.x1 = tgt.x1;
+                overlay.y1 = tgt.y1;
+                overlay.cx = (tgt.x0 + tgt.x1) / 2;
+                overlay.cy = tgt.y0 + Math.max(8, (tgt.y1 - tgt.y0) * 0.28);
+            }
+            momPhotoLayoutOverlay();
+        };
+        chip.addEventListener('pointermove', move);
+        chip.addEventListener('pointerup', up);
+        chip.addEventListener('pointercancel', up);
+        void box;
+    });
+}
+
+function momPhotoHitTarget(clientX, clientY) {
+    const els = document.elementsFromPoint(clientX, clientY);
+    return els.find((el) => el.classList && el.classList.contains('room-photo-target')) || null;
+}
+
+function momPhotoFindBoxEl(bid) {
+    return [...document.querySelectorAll('.room-photo-target')].find((el) => el.dataset.bookingId === bid) || null;
+}
+
+function momPhotoSelectBox(bookingId) {
+    const st = momPhotoVerifyState;
+    if (!st) return;
+    st.selectedId = bookingId || '';
+    document.querySelectorAll('.room-photo-target').forEach((el) => {
+        el.classList.toggle('is-on', !!bookingId && el.dataset.bookingId === bookingId);
+        const num = el.querySelector('.room-photo-cell-num');
+        if (num) num.style.visibility = (bookingId && el.dataset.bookingId === bookingId) ? 'hidden' : '';
+    });
+    document.querySelectorAll('.room-photo-assign-row').forEach((el) => {
+        const on = !!bookingId && el.dataset.bookingId === bookingId;
+        el.classList.toggle('is-focus', on);
+        if (on) el.scrollIntoView({ block: 'nearest' });
+    });
+    momPhotoPlaceTypeInput();
+}
+
+function momPhotoPlaceTypeInput() {
+    const inp = document.getElementById('roomPhotoTypeInput');
+    const st = momPhotoVerifyState;
+    if (!inp) return;
+    const box = st && st.selectedId
+        ? (st.boxes || []).find((b) => b.booking_id === st.selectedId)
+        : null;
+    const cell = box ? momPhotoFindBoxEl(box.booking_id) : null;
+    if (!box || !cell) {
+        inp.classList.remove('is-on');
+        return;
+    }
+    const keep = document.activeElement === inp;
+    inp.style.left = cell.style.left;
+    inp.style.top = cell.style.top;
+    inp.style.width = cell.style.width;
+    const h = Math.max(22, Math.min(36, parseFloat(cell.style.height) || 28));
+    inp.style.height = `${h}px`;
+    inp.style.fontSize = `${Math.max(12, Math.min(22, (parseFloat(cell.style.width) || 24) * 0.5))}px`;
+    if (!keep) inp.value = box.room ? momPhotoDisplayRoom(box.room) : '';
+    inp.classList.add('is-on');
+    inp.setAttribute('aria-label', uiT('roomPhoto.typeRoom', 'Type room'));
+    if (!keep) {
+        requestAnimationFrame(() => {
+            inp.focus();
+            inp.select();
+        });
+    }
+}
+
+function momPhotoApplyTypedRoom(raw) {
+    const st = momPhotoVerifyState;
+    if (!st || !st.selectedId) return false;
+    const box = (st.boxes || []).find((b) => b.booking_id === st.selectedId);
+    if (!box) return false;
+    const t = String(raw || '').trim();
+    if (!t) {
+        box.room = '';
+    } else {
+        const parsed = momPhotoParseTypedRoom(t);
+        if (!parsed) return false;
+        box.room = parsed;
+    }
+    const cell = momPhotoFindBoxEl(box.booking_id);
+    if (cell) {
+        cell.classList.toggle('has-room', !!box.room);
+        const num = cell.querySelector('.room-photo-cell-num');
+        if (num) num.textContent = box.room ? momPhotoDisplayRoom(box.room) : '';
+    }
+    document.querySelectorAll('.room-photo-assign-row').forEach((el) => {
+        if (el.dataset.bookingId !== box.booking_id) return;
+        el.classList.toggle('is-empty', !box.room);
+        const rm = el.querySelector('.room-photo-assign-rm');
+        if (rm) rm.textContent = box.room ? momPhotoDisplayRoom(box.room) : '·';
+    });
+    return true;
+}
+
+function momPhotoSelectNextBox(dir) {
+    const st = momPhotoVerifyState;
+    const boxes = (st && st.boxes) || [];
+    if (!boxes.length) return;
+    let i = boxes.findIndex((b) => b.booking_id === st.selectedId);
+    if (i < 0) i = dir > 0 ? -1 : 0;
+    i = (i + dir + boxes.length) % boxes.length;
+    momPhotoSelectBox(boxes[i].booking_id);
+}
+
+function momPhotoRenderAssignList(st) {
+    const list = document.getElementById('roomPhotoAssignList');
+    if (!list) return;
+    list.innerHTML = '';
+    const title = document.createElement('div');
+    title.className = 'room-photo-assign-title';
+    title.textContent = uiT('roomPhoto.listTitle', 'Click a row, type the room');
+    list.appendChild(title);
+    const rows = (st && st.boxes) || [];
+    if (!rows.length) {
+        const empty = document.createElement('div');
+        empty.className = 'room-photo-assign-meta';
+        empty.textContent = uiT('roomPhoto.listEmpty', 'No appointments found on this photo.');
+        list.appendChild(empty);
+        return;
+    }
+    rows.forEach((o) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'room-photo-assign-row';
+        if (!o.room) btn.classList.add('is-empty');
+        if (st.selectedId && st.selectedId === o.booking_id) btn.classList.add('is-focus');
+        btn.dataset.bookingId = o.booking_id || '';
+        const rm = document.createElement('span');
+        rm.className = 'room-photo-assign-rm';
+        rm.textContent = o.room ? momPhotoDisplayRoom(o.room) : '·';
+        const meta = document.createElement('span');
+        meta.className = 'room-photo-assign-meta';
+        const who = (o.customer || '').split(' ')[0] || '';
+        const line = document.createElement('span');
+        line.textContent = [o.time, o.orig, who].filter(Boolean).join(' · ');
+        meta.appendChild(line);
+        btn.appendChild(rm);
+        btn.appendChild(meta);
+        btn.addEventListener('click', () => momPhotoSelectBox(o.booking_id));
+        list.appendChild(btn);
+    });
+}
+
+function momShowRoomPhotoVerifyStage(data, blobUrl) {
+    const stage = document.getElementById('roomPhotoVerifyStage');
+    const preview = document.getElementById('roomPhotoImportPreview');
+    const img = document.getElementById('roomPhotoOverlayImg');
+    const dialog = document.querySelector('.room-photo-import-dialog');
+    if (!stage || !img) return;
+    if (preview) preview.hidden = true;
+    if (dialog) dialog.classList.add('is-verify');
+    momPhotoVerifyState = {
+        date: document.getElementById('dateInput')?.value,
+        boxes: momPhotoSeedBoxes(data || {}),
+        overlays: momPhotoBuildOverlays(data || {}),
+        targets: data.targets || [],
+        selectedId: '',
+        imageW: data.image_width || 0,
+        imageH: data.image_height || 0,
+        parse: data,
+    };
+    img.onload = () => {
+        requestAnimationFrame(() => requestAnimationFrame(() => momPhotoLayoutOverlay()));
+    };
+    img.src = blobUrl;
+    stage.hidden = false;
+    requestAnimationFrame(() => requestAnimationFrame(() => momPhotoLayoutOverlay()));
+}
+
+function momPhotoReviewRowsFromData(data) {
+    const rows = [];
+    (data.applied || []).forEach((a) => {
+        rows.push({
+            kind: 'pinned',
+            time: a.time || '',
+            orig: a.orig || '',
+            customer: a.customer || '',
+            room: a.room || '',
+            booking_id: a.booking_id || '',
+            message: `${a.previous_room || ''} → ${a.room || ''}`.trim(),
+        });
+    });
+    (data.review || []).forEach((r) => {
+        rows.push({
+            kind: r.kind || 'note',
+            time: r.time || '',
+            orig: r.orig || '',
+            customer: r.customer || '',
+            room: r.room || '',
+            booking_id: r.booking_id || '',
+            message: r.message || '',
+        });
+    });
+    if (!rows.length && (data.unchanged || []).length) {
+        (data.unchanged || []).forEach((a) => {
+            rows.push({
+                kind: 'ok',
+                time: a.time || '',
+                orig: a.orig || '',
+                customer: a.customer || '',
+                room: a.room || '',
+                booking_id: a.booking_id || '',
+                message: 'already matched',
+            });
+        });
+    }
+    return rows;
+}
+
+function momShowRoomPhotoReviewDock(data) {
+    const dock = document.getElementById('roomPhotoReviewDock');
+    const list = document.getElementById('roomPhotoReviewList');
+    const summary = document.getElementById('roomPhotoReviewSummary');
+    if (!dock || !list || !summary) return;
+    const n = typeof data.applied_count === 'number' ? data.applied_count : ((data && data.applied) || []).length;
+    const tpl = n
+        ? uiT('roomPhoto.summary', 'Pinned {n} room(s). Check anything below.').replace('{n}', String(n))
+        : uiT('roomPhoto.summaryNone', 'No rooms changed. Check the list below.');
+    summary.textContent = (data && data.message) ? `${data.message}` : tpl;
+    list.innerHTML = '';
+    const rows = momPhotoReviewRowsFromData(data || {});
+    rows.forEach((r) => {
+        const tr = document.createElement('tr');
+        const kindTd = document.createElement('td');
+        const kind = document.createElement('span');
+        kind.className = 'room-photo-review-kind';
+        kind.setAttribute('data-kind', r.kind || 'note');
+        kind.textContent = r.kind || 'note';
+        kindTd.appendChild(kind);
+        const whenTd = document.createElement('td');
+        whenTd.textContent = r.time || '';
+        const whoTd = document.createElement('td');
+        whoTd.textContent = `${r.customer || ''} ${r.orig || ''}`.trim() || (r.message || '');
+        whoTd.title = r.message || '';
+        const roomTd = document.createElement('td');
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'room-photo-review-room';
+        inp.value = r.room ? momPhotoDisplayRoom(r.room) : '';
+        inp.setAttribute('aria-label', uiT('roomPhoto.colRoom', 'Room'));
+        inp.dataset.bookingId = r.booking_id || '';
+        if (!r.booking_id) inp.disabled = true;
+        inp.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                void momPhotoSaveReviewRoom(inp);
+            }
+        });
+        inp.addEventListener('change', () => void momPhotoSaveReviewRoom(inp));
+        roomTd.appendChild(inp);
+        tr.appendChild(kindTd);
+        tr.appendChild(whenTd);
+        tr.appendChild(whoTd);
+        tr.appendChild(roomTd);
+        list.appendChild(tr);
+    });
+    dock.classList.add('is-open');
+    dock.classList.remove('is-min');
+    dock.style.display = 'flex';
+    dock.setAttribute('aria-hidden', 'false');
+}
+
+async function momPhotoSaveReviewRoom(inp) {
+    const date = document.getElementById('dateInput')?.value;
+    const bid = inp.dataset.bookingId;
+    const room = momPhotoParseTypedRoom(inp.value);
+    if (!date || !bid) return;
+    if (room == null) {
+        inp.title = uiT('roomPhoto.badRoom', 'Use 0–6 or 02C');
+        inp.style.borderColor = '#c62828';
+        return;
+    }
+    inp.style.borderColor = '';
+    inp.value = momPhotoDisplayRoom(room);
+    const res = await fetch('/api/room/import-photo-apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date, pins: [{ booking_id: bid, room }] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        inp.style.borderColor = '#c62828';
+        return;
+    }
+    if (data.day) {
+        try { applyDayPayloadFromRoomMutationBody(data.day); } catch (e) { loadDay({ soft: true }); }
+    }
+    inp.title = uiT('roomPhoto.roomSaved', 'Room updated');
+}
+
+async function momPhotoApproveVerify() {
+    const st = momPhotoVerifyState;
+    const date = (st && st.date) || document.getElementById('dateInput')?.value;
+    const status = document.getElementById('roomPhotoImportStatus');
+    if (!date) return;
+    const pins = [];
+    const seen = {};
+    ((st && st.boxes) || (st && st.overlays) || []).forEach((o) => {
+        if (!o.booking_id || !o.room) return;
+        if (seen[o.booking_id]) return;
+        seen[o.booking_id] = true;
+        pins.push({ booking_id: o.booking_id, room: o.room });
+    });
+    let data;
+    try {
+        const res = await fetch('/api/room/import-photo-apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ date, pins }),
+        });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || uiT('roomPhoto.fail', 'Could not import rooms from that image.'));
+    } catch (err) {
+        if (status) {
+            status.hidden = false;
+            status.classList.add('is-error');
+            status.textContent = (err && err.message) || uiT('roomPhoto.fail', 'Could not import rooms from that image.');
+        }
+        return;
+    }
+    if (data.day) {
+        try { applyDayPayloadFromRoomMutationBody(data.day); } catch (e) { loadDay({ soft: true }); }
+    }
+    const reviewSrc = st && st.parse ? Object.assign({}, st.parse, data, {
+        applied: pins.map((p) => {
+            const o = ((st.boxes || []).find((x) => x.booking_id === p.booking_id)
+                || (st.overlays || []).find((x) => x.booking_id === p.booking_id)
+                || {});
+            return {
+                booking_id: p.booking_id,
+                room: p.room,
+                customer: o.customer || '',
+                orig: o.orig || '',
+                time: o.time || '',
+                previous_room: o.previous_room || '',
+            };
+        }),
+        applied_count: pins.length,
+        review: (st.parse && st.parse.review) || [],
+    }) : data;
+    momShowRoomPhotoReviewDock(reviewSrc);
+    momCloseRoomPhotoImportModal();
+}
+
+async function momImportRoomPhotoBlob(blob) {
+    const date = document.getElementById('dateInput')?.value;
+    const status = document.getElementById('roomPhotoImportStatus');
+    const preview = document.getElementById('roomPhotoImportPreview');
+    const verify = momPhotoVerifyChecked();
+    if (!date) {
+        if (status) {
+            status.hidden = false;
+            status.classList.add('is-error');
+            status.textContent = uiT('roomPhoto.needDate', 'Load a calendar day first.');
+        }
+        return;
+    }
+    if (!blob) {
+        if (status) {
+            status.hidden = false;
+            status.classList.add('is-error');
+            status.textContent = uiT('roomPhoto.needImage', 'Choose or paste a screenshot first.');
+        }
+        return;
+    }
+    let blobUrl = '';
+    try {
+        if (preview && preview.dataset.url) URL.revokeObjectURL(preview.dataset.url);
+        blobUrl = URL.createObjectURL(blob);
+        if (preview) {
+            preview.dataset.url = blobUrl;
+            preview.src = blobUrl;
+            preview.hidden = verify;
+        }
+    } catch (e) { /* ignore */ }
+    if (status) {
+        status.hidden = false;
+        status.classList.remove('is-error');
+        status.textContent = verify
+            ? uiT('roomPhoto.reading', 'Reading handwritten rooms…')
+            : uiT('roomPhoto.working', 'Reading her rooms and pinning matches…');
+    }
+    const fd = new FormData();
+    fd.append('date', date);
+    fd.append('apply', verify ? 'false' : 'true');
+    const name = (blob.type && blob.type.indexOf('jpeg') >= 0) ? 'rooms.jpg' : 'rooms.png';
+    fd.append('file', blob, name);
+    let data;
+    try {
+        const res = await fetch('/api/room/import-photo', { method: 'POST', body: fd });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error((data && data.detail) || uiT('roomPhoto.fail', 'Could not import rooms from that image.'));
+        }
+    } catch (err) {
+        if (status) {
+            status.classList.add('is-error');
+            status.textContent = (err && err.message) || uiT('roomPhoto.fail', 'Could not import rooms from that image.');
+        }
+        return;
+    }
+    if (status) {
+        status.classList.toggle('is-error', data && data.success === false);
+        status.textContent = data.message || '';
+    }
+    if (verify && data && data.success !== false) {
+        momShowRoomPhotoVerifyStage(data, blobUrl);
+        return;
+    }
+    if (data && data.day) {
+        try { applyDayPayloadFromRoomMutationBody(data.day); } catch (e) { loadDay({ soft: true }); }
+    }
+    momShowRoomPhotoReviewDock(data || {});
+    momCloseRoomPhotoImportModal();
+}
+
+function initRoomPhotoImport() {
+    const launch = document.getElementById('roomPhotoImportBtn');
+    const modal = document.getElementById('roomPhotoImportModal');
+    const fileInput = document.getElementById('roomPhotoImportFile');
+    const chooseBtn = document.getElementById('roomPhotoChooseBtn');
+    const closeBtn = document.getElementById('roomPhotoImportCloseBtn');
+    const backdrop = document.getElementById('roomPhotoImportBackdrop');
+    const dock = document.getElementById('roomPhotoReviewDock');
+    const approveBtn = document.getElementById('roomPhotoApproveBtn');
+    if (!launch || !modal || launch.dataset.bound === '1') return;
+    launch.dataset.bound = '1';
+
+    launch.addEventListener('click', () => momOpenRoomPhotoImportModal());
+    closeBtn?.addEventListener('click', () => momCloseRoomPhotoImportModal());
+    backdrop?.addEventListener('click', () => momCloseRoomPhotoImportModal());
+    chooseBtn?.addEventListener('click', () => fileInput && fileInput.click());
+    approveBtn?.addEventListener('click', () => void momPhotoApproveVerify());
+    const typeInp = document.getElementById('roomPhotoTypeInput');
+    if (typeInp && typeInp.dataset.bound !== '1') {
+        typeInp.dataset.bound = '1';
+        typeInp.addEventListener('input', () => {
+            const v = typeInp.value;
+            if (!v.trim()) {
+                momPhotoApplyTypedRoom('');
+                return;
+            }
+            if (momPhotoApplyTypedRoom(v)) {
+                const st = momPhotoVerifyState;
+                const box = st && (st.boxes || []).find((b) => b.booking_id === st.selectedId);
+                if (box && box.room) typeInp.value = momPhotoDisplayRoom(box.room);
+            }
+        });
+        typeInp.addEventListener('keydown', (e) => {
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                momPhotoSelectNextBox(e.shiftKey ? -1 : 1);
+                return;
+            }
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                momPhotoSelectNextBox(1);
+                return;
+            }
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                momPhotoSelectBox('');
+            }
+        });
+    }
+    fileInput?.addEventListener('change', () => {
+        const f = fileInput.files && fileInput.files[0];
+        if (f) void momImportRoomPhotoBlob(f);
+        fileInput.value = '';
+    });
+    document.addEventListener('paste', (e) => {
+        if (e.target && e.target.id === 'roomPhotoTypeInput') return;
+        const open = modal.style.display !== 'none' && modal.getAttribute('aria-hidden') !== 'true';
+        if (!open) return;
+        const items = (e.clipboardData && e.clipboardData.items) ? [...e.clipboardData.items] : [];
+        const img = items.find((it) => it.type && it.type.indexOf('image/') === 0);
+        if (!img) return;
+        const blob = img.getAsFile();
+        if (!blob) return;
+        e.preventDefault();
+        void momImportRoomPhotoBlob(blob);
+    });
+    window.addEventListener('resize', () => {
+        if (momPhotoVerifyState) momPhotoLayoutOverlay();
+    });
+    const overlayWrap = document.getElementById('roomPhotoOverlayWrap');
+    if (overlayWrap && typeof ResizeObserver !== 'undefined' && overlayWrap.dataset.roBound !== '1') {
+        overlayWrap.dataset.roBound = '1';
+        const ro = new ResizeObserver(() => {
+            if (momPhotoVerifyState) momPhotoLayoutOverlay();
+        });
+        ro.observe(overlayWrap);
+    }
+    const grip = document.getElementById('roomPhotoResizeGrip');
+    const dialog = modal.querySelector('.room-photo-import-dialog');
+    if (grip && dialog && grip.dataset.bound !== '1') {
+        grip.dataset.bound = '1';
+        let sizeDrag = null;
+        grip.addEventListener('pointerdown', (e) => {
+            if (e.button != null && e.button !== 0) return;
+            const r = dialog.getBoundingClientRect();
+            sizeDrag = { sx: e.clientX, sy: e.clientY, w: r.width, h: r.height };
+            try { grip.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+            e.preventDefault();
+            e.stopPropagation();
+        });
+        grip.addEventListener('pointermove', (e) => {
+            if (!sizeDrag) return;
+            const w = Math.min(window.innerWidth - 8, Math.max(420, sizeDrag.w + (e.clientX - sizeDrag.sx)));
+            const h = Math.min(window.innerHeight - 8, Math.max(360, sizeDrag.h + (e.clientY - sizeDrag.sy)));
+            dialog.style.width = `${Math.round(w)}px`;
+            dialog.style.height = `${Math.round(h)}px`;
+            dialog.style.maxWidth = 'none';
+            dialog.style.maxHeight = 'none';
+            if (momPhotoVerifyState) momPhotoLayoutOverlay();
+        });
+        const endSize = () => {
+            sizeDrag = null;
+            if (momPhotoVerifyState) momPhotoLayoutOverlay();
+        };
+        grip.addEventListener('pointerup', endSize);
+        grip.addEventListener('pointercancel', endSize);
+    }
+
+    const minBtn = document.getElementById('roomPhotoReviewMinBtn');
+    const dockClose = document.getElementById('roomPhotoReviewCloseBtn');
+    const handle = document.getElementById('roomPhotoReviewDragHandle');
+    minBtn?.addEventListener('click', () => dock?.classList.toggle('is-min'));
+    dockClose?.addEventListener('click', () => {
+        if (!dock) return;
+        dock.classList.remove('is-open');
+        dock.style.display = 'none';
+        dock.setAttribute('aria-hidden', 'true');
+    });
+    let drag = null;
+    handle?.addEventListener('pointerdown', (e) => {
+        if (e.button != null && e.button !== 0) return;
+        if (e.target.closest('.room-photo-review-icon-btn')) return;
+        if (!dock) return;
+        const r = dock.getBoundingClientRect();
+        drag = { sx: e.clientX, sy: e.clientY, left: r.left, top: r.top };
+        try { handle.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        e.preventDefault();
+    });
+    handle?.addEventListener('pointermove', (e) => {
+        if (!drag || !dock) return;
+        let left = drag.left + (e.clientX - drag.sx);
+        let top = drag.top + (e.clientY - drag.sy);
+        const w = dock.offsetWidth || 320;
+        const h = dock.offsetHeight || 80;
+        left = Math.min(Math.max(8, window.innerWidth - w - 8), Math.max(8, left));
+        top = Math.min(Math.max(8, window.innerHeight - h - 8), Math.max(8, top));
+        dock.style.left = `${Math.round(left)}px`;
+        dock.style.top = `${Math.round(top)}px`;
+        dock.style.right = 'auto';
+        dock.style.bottom = 'auto';
+    });
+    handle?.addEventListener('pointerup', () => { drag = null; });
+    handle?.addEventListener('pointercancel', () => { drag = null; });
 }
 
 /** Narrow screens: scroll phone list / checkout so in-progress or next-upcoming row is visible (selected day must be today). */
@@ -4682,6 +6805,33 @@ function calendarOfficialHoursBoundaryClass(timeSlot) {
     return '';
 }
 
+const CALENDAR_NIGHT_HOUR = 22;
+
+/** 10:00 PM, or later if a visit is still going then. Night rows start at this instant. */
+function calendarNightStartsAtMs(dateString, events) {
+    let y;
+    let mo;
+    let d;
+    if (dateString && /^\d{4}-\d{2}-\d{2}$/.test(String(dateString))) {
+        const parts = String(dateString).split('-').map(Number);
+        y = parts[0];
+        mo = parts[1];
+        d = parts[2];
+    } else {
+        const now = new Date();
+        y = now.getFullYear();
+        mo = now.getMonth() + 1;
+        d = now.getDate();
+    }
+    let night = new Date(y, mo - 1, d, CALENDAR_NIGHT_HOUR, 0, 0, 0).getTime();
+    (events || []).forEach((ev) => {
+        if (!ev || ev.room === 'ADDON') return;
+        const end = calendarColumnEventWallEndMs(ev);
+        if (Number.isFinite(end) && end > night) night = end;
+    });
+    return night;
+}
+
 /** Return today's date as YYYY-MM-DD in local time (not UTC). */
 function getTodayLocal() {
     const d = new Date();
@@ -4944,6 +7094,46 @@ function preferTodaySessionKey() {
     return `momPreferToday_${getTodayLocal()}`;
 }
 
+/** People on the calendar: each booking is 1, a couple booking is 2. Skips add-on / voice-test rows. */
+function calendarDayCustomerHeadcount(events) {
+    const seen = new Set();
+    let n = 0;
+    for (const ev of events || []) {
+        if (!ev) continue;
+        if (String(ev.room || '').trim() === 'ADDON') continue;
+        if (ev.is_voice_test) continue;
+        const bid = String(ev.booking_id || '');
+        if (bid) {
+            if (seen.has(bid)) continue;
+            seen.add(bid);
+        }
+        n += String(ev.type || '').toLowerCase() === 'couple' ? 2 : 1;
+    }
+    return n;
+}
+
+function updateCalendarCustomerCount(events) {
+    const el = document.getElementById('calendarCustomerCount');
+    if (!el) return;
+    const n = calendarDayCustomerHeadcount(events);
+    const title = uiT('calendar.customerCountTitle', 'People on today’s calendar. A couple counts as 2.');
+    el.title = title;
+    el.setAttribute('aria-label', title);
+    if (!events || !events.length) {
+        el.hidden = true;
+        el.textContent = '';
+        return;
+    }
+    const label = uiTParams('calendar.customerCount', { n: String(n) }, n + ' customers');
+    const nStr = String(n);
+    let html = escapeHtml(label);
+    if (html.indexOf(nStr) !== -1) {
+        html = html.replace(nStr, '<span class="calendar-customer-count-n">' + escapeHtml(nStr) + '</span>');
+    }
+    el.innerHTML = html;
+    el.hidden = false;
+}
+
 function formatDateHoverSummaryHtml(customerCount, totalStr) {
     const nStr = String(customerCount);
     const tEsc = escapeHtml(totalStr);
@@ -4959,7 +7149,63 @@ function formatDateHoverSummaryHtml(customerCount, totalStr) {
     return `Customers: <strong>${nStr}</strong> · Total: <strong>${tEsc}</strong>`;
 }
 
+function dismissAppointmentNotesTooltips() {
+    document.querySelectorAll('.appointment-notes-tooltip').forEach((el) => el.remove());
+}
+
+/** Hover bubbles are removed only on mouseleave. A calendar redraw drops the anchor first, so the bubble stays. */
+function installMomHoverPopupGuard() {
+    if (document.documentElement.dataset.momHoverPopupGuard === '1') return;
+    document.documentElement.dataset.momHoverPopupGuard = '1';
+    const over = (e, sel) => !!(e.target && e.target.closest && e.target.closest(sel));
+    const clearIfPointerLeft = (e) => {
+        if (!over(e, '.appointment-notes-indicator')) dismissAppointmentNotesTooltips();
+        if (!over(e, '.date-input-box')) {
+            document.querySelectorAll('.date-hover-summary-tooltip').forEach((el) => el.remove());
+        }
+        if (!over(e, '.capacity-appt-facial[data-mom-facial-hint]')) {
+            const facial = document.getElementById('momFacialCapHint');
+            if (facial) facial.remove();
+        }
+        if (!over(e, '[data-desk-note-body], [data-desk-tooltip]')) {
+            const desk = document.getElementById('momDeskNoteTooltip');
+            if (desk && desk.style.display !== 'none') desk.style.display = 'none';
+        }
+        const staffTip = document.getElementById('momStaffingTurnTooltip');
+        if (
+            staffTip
+            && staffTip.style.display !== 'none'
+            && !over(e, '.staffing-avail-turn-preview-row-count')
+            && !over(e, '#momStaffingTurnTooltip')
+        ) {
+            staffTip.style.display = 'none';
+            const conn = document.getElementById('momStaffingTurnConnector');
+            if (conn) conn.style.display = 'none';
+        }
+    };
+    const clearOnScrollOrLeave = (e) => {
+        dismissAppointmentNotesTooltips();
+        document.querySelectorAll('.date-hover-summary-tooltip').forEach((el) => el.remove());
+        const facial = document.getElementById('momFacialCapHint');
+        if (facial) facial.remove();
+        const desk = document.getElementById('momDeskNoteTooltip');
+        if (desk) desk.style.display = 'none';
+        if (e && e.target && e.target.closest && e.target.closest('#momStaffingTurnTooltip')) return;
+        const staffTip = document.getElementById('momStaffingTurnTooltip');
+        if (staffTip) staffTip.style.display = 'none';
+        const conn = document.getElementById('momStaffingTurnConnector');
+        if (conn) conn.style.display = 'none';
+    };
+    document.addEventListener('pointermove', clearIfPointerLeft, true);
+    document.addEventListener('scroll', clearOnScrollOrLeave, true);
+    document.addEventListener('pointerout', (e) => {
+        if (!e.relatedTarget) clearOnScrollOrLeave(e);
+    }, true);
+    window.addEventListener('blur', clearOnScrollOrLeave);
+}
+
 function initDateHoverSummaryTooltip() {
+    installMomHoverPopupGuard();
     const box = document.querySelector('.header-date-inline .date-input-box');
     if (!box || box.dataset.dateHoverBound === '1') return;
     box.dataset.dateHoverBound = '1';
@@ -5044,15 +7290,8 @@ function updateHeaderDateHoverSummary(data) {
     if (!dateInput) return;
     const dateBox = dateInput.closest('.date-input-box');
     const events = data && Array.isArray(data.events) ? data.events : [];
-
-    const seen = new Set();
-    for (const ev of events) {
-        const cid = (ev && ev.customer_id != null) ? String(ev.customer_id).trim() : '';
-        const cname = (ev && ev.customer != null) ? String(ev.customer).trim() : '';
-        const key = (cid || cname) ? (cid || cname).toLowerCase() : '';
-        if (key) seen.add(key);
-    }
-    const customerCount = seen.size;
+    const customerCount = calendarDayCustomerHeadcount(events);
+    updateCalendarCustomerCount(events);
 
     let totalMin = 0;
     for (const ev of events) totalMin += (getDurationMinutes(ev) || 0);
@@ -5156,7 +7395,7 @@ function calculateOverlapPositions(appointments) {
     const ranges = appointments.map((apt) => ({
         key: calendarAppointmentOverlapLayoutKey(apt),
         booking_id: apt.booking_id,
-        start: new Date(apt.start_at).getTime(),
+        start: calendarLayoutStartMs(apt),
         end: calendarColumnEventOverlapLayoutEndMs(apt),
         appointment: apt,
     }));
@@ -5332,11 +7571,16 @@ function todayAppointmentsServiceCalendarLine(appointment) {
     const serviceStr = (rawService != null && typeof rawService === 'string') ? rawService : (rawService != null ? String(rawService) : '');
     const displayService = appointment.display_service || '';
     const isCouple = appointment.type === 'couple';
+    const roomSplitFacial = (serviceStr + ' ' + displayService).toLowerCase().includes('facial');
     const sliceServicePrefix = appointment._roomViewSlice === 'couple_massage'
         ? uiT('calendar.sliceCoupleMassage', 'Couples massage · ')
         : appointment._roomViewSlice === 'couple_facial'
             ? uiT('calendar.sliceFacialOne', 'Facial (1 client) · ')
-            : '';
+            : appointment._roomViewSlice === 'room_split_rest'
+                ? (roomSplitFacial
+                    ? uiT('calendar.sliceRoomSplitFacial', 'Facial · ')
+                    : uiT('calendar.sliceRoomSplit', 'Next room · '))
+                : '';
     const rawCatalogService = ((displayService && displayService.trim()) ? displayService.trim() : serviceStr);
     let serviceDisplayStr = calendarStripPainReliefOilFromServiceLine(sliceServicePrefix + uiCatalogLine(rawCatalogService));
     const startMs = new Date(appointment.start_at).getTime();
@@ -5346,6 +7590,17 @@ function todayAppointmentsServiceCalendarLine(appointment) {
         serviceDisplayStr = calendarReorderCoupleServiceHeadline(serviceDisplayStr, durRound);
     }
     return serviceDisplayStr;
+}
+
+function todayAppointmentsOriSqMassPlain(appointment, therapists) {
+    if (!appointment) return '';
+    const oriFull = (appointment.original_therapist || '').trim();
+    const anyAvail = !!appointment.original_any_available;
+    if (!oriFull || oriFull === '—' || oriFull.toLowerCase() === 'staff') {
+        return anyAvail ? uiT('detail.bookWithAny', 'Book with any available') : '';
+    }
+    const dup = buildTherapistFirstNameDuplicates(therapists || []);
+    return therapistSelectOptionLabel(oriFull, dup) || therapistFirstNameOnly(oriFull) || oriFull;
 }
 
 function todayAppointmentsRequestedMasseusePlain(appointment, therapists) {
@@ -5485,6 +7740,7 @@ function todayAppointmentsCsvHeaders() {
         uiT('todayAppts.colLength', 'Length (min)'),
         uiT('todayAppts.colRoom', 'Room'),
         uiT('todayAppts.colCustomer', 'Customer'),
+        uiT('todayAppts.colOriSqMass', 'ORI SQ MASS'),
         uiT('todayAppts.colRequested', 'Requested masseuse'),
         uiT('todayAppts.colService', 'Service (calendar)'),
         uiT('todayAppts.colNotes', 'Notes'),
@@ -5506,6 +7762,7 @@ function buildTodayAppointmentsCsv() {
             String(r.lengthMin),
             todayAppointmentsRoomPlain(r),
             cust,
+            todayAppointmentsOriSqMassPlain(apt, therapists),
             todayAppointmentsRequestedMasseusePlain(apt, therapists),
             todayAppointmentsServiceCalendarLine(apt),
             todayAppointmentsNotesPlain(apt),
@@ -5581,6 +7838,9 @@ function refreshTodayAppointmentsModalTable() {
         const apt = r.appointment;
         const displayEnd = r.displayEnd;
         const cust = escapeHtml(calendarCustomerHeadlineShort(apt));
+        const oriFull = (apt.original_therapist || '').trim();
+        const ori = escapeHtml(todayAppointmentsOriSqMassPlain(apt, therapists));
+        const oriTitle = oriFull ? ` title="${escapeHtml(oriFull)}"` : '';
         const svc = escapeHtml(todayAppointmentsServiceCalendarLine(apt));
         const req = escapeHtml(todayAppointmentsRequestedMasseusePlain(apt, therapists));
         const asg = escapeHtml(todayAppointmentsAssignedPlain(apt, therapists));
@@ -5601,6 +7861,7 @@ function refreshTodayAppointmentsModalTable() {
             <td>${escapeHtml(String(r.lengthMin))}</td>
             <td class="today-appts-col-room">${todayAppointmentsRoomCellHtml(r)}</td>
             <td>${cust}</td>
+            <td class="today-appts-col-ori"${oriTitle}>${ori}</td>
             <td>${req}</td>
             <td>${svc.replace(/\n/g, '<br>')}</td>
             <td class="today-appts-notes-cell">${notes.replace(/\n/g, '<br>')}</td>
@@ -5986,11 +8247,15 @@ document.addEventListener('DOMContentLoaded', () => {
     initCalendarZoom();
     initPhoneCalendarLayoutToggle();
     initDesktopPhoneListMirrorPanel();
+    initScratchStickyPad();
+    initZhTranslateBox();
+    initRoomPhotoImport();
     initDateQuickPickCluster();
     initCalendarStickyToolbarResize();
     initCalendarFullscreenControls();
     momSyncCalendarFullscreenChrome();
     initCalendarScreenshots();
+    initGoogleReviewsImport();
     initCheckinCheckoutPanels();
     initDateHoverSummaryTooltip();
     initStaffingControls();
@@ -6898,6 +9163,7 @@ function initDayLayoutUnlockModal() {
 
 /** Apply a day JSON payload to the dashboard (memory, network, or persisted history). */
 function applyDayPayloadToUI(data, requestedDate, dateForMessages, addedCalendarLoading, calendarContainer) {
+    momOverlayPendingRooms(data && data.events, momDayApplyAuthoritative);
     currentData = data;
     syncDayLayoutFreezeCheckbox(data);
     invalidateMomFacialStaffingSimCache();
@@ -6928,17 +9194,18 @@ function applyDayPayloadToUI(data, requestedDate, dateForMessages, addedCalendar
         hideNoBookingsMessage();
     }
 
-    renderNextAvailable(data.next_couple_available, data.next_single_available);
-    renderCustomerRequestsSummary(data.events, data.therapists);
-    renderFacialSummary(data.facial_summary);
-    renderTherapistOrderBar(data.therapists, data.therapist_order, data.date);
-    renderCalendar(data);
-    showUnassigned(data.events);
-    updateNoRoomsAlert(data);
-    updateNoRoomBookingAlert(data);
-    renderCancelledAlerts();
-    renderRescheduleAlerts();
-    updateCheckinCheckoutPanels();
+    try { renderNextAvailable(data.next_couple_available, data.next_single_available); } catch (e) { console.warn(e); }
+    try { renderCustomerRequestsSummary(data.events, data.therapists); } catch (e) { console.warn(e); }
+    try { renderFacialSummary(data.facial_summary); } catch (e) { console.warn(e); }
+    try { renderTherapistOrderBar(data.therapists, data.therapist_order, data.date); } catch (e) { console.warn(e); }
+    try { renderCalendar(data); } catch (e) { console.warn('renderCalendar failed', e); }
+    try { showUnassigned(data.events); } catch (e) { /* ignore */ }
+    try { updateNoRoomsAlert(data); } catch (e) { /* ignore */ }
+    try { void refreshSquareBlockHints(); } catch (e) { /* ignore */ }
+    try { updateNoRoomBookingAlert(data); } catch (e) { /* ignore */ }
+    try { renderCancelledAlerts(); } catch (e) { /* ignore */ }
+    try { renderRescheduleAlerts(); } catch (e) { /* ignore */ }
+    try { updateCheckinCheckoutPanels(); } catch (e) { console.warn(e); }
     finishDayLoadUi(addedCalendarLoading, calendarContainer);
     showCalendar();
     updateUndoRoomButton(dateForMessages);
@@ -6979,6 +9246,8 @@ async function loadDay(opts) {
         return;
     }
     const requestedDate = date;
+    const seq = ++momLoadDaySeq;
+    const loadStillCurrent = () => seq === momLoadDaySeq;
     if (momLoadDayLastRequestedDate !== requestedDate) {
         clearCheckinCheckoutDraftGuards();
         momLoadDayLastRequestedDate = requestedDate;
@@ -7017,7 +9286,7 @@ async function loadDay(opts) {
     const calendarAlreadyVisible = calendarContainer && calendarContainer.style.display === 'block';
 
     // Today / yesterday: paint from short-lived memory cache first, then hit the network (unless only history skip below).
-    if (memOk && useCache && !force && !skipNetwork) {
+    if (memOk && useCache && !force && !skipNetwork && mem.at >= momDeskEditAt && loadStillCurrent()) {
         try {
             applyDayPayloadToUI(mem.data, requestedDate, date, false, null);
         } catch (e) {
@@ -7071,6 +9340,10 @@ async function loadDay(opts) {
             finishDayLoadUi(addedCalendarLoading, calendarContainer);
             return;
         }
+        if (!loadStillCurrent()) {
+            finishDayLoadUi(addedCalendarLoading, calendarContainer);
+            return;
+        }
         if (typeof window !== 'undefined' && window.__MOM_DEBUG_DAY__) {
             console.log('[MOM debug day]', {
             date: data.date,
@@ -7121,10 +9394,10 @@ async function loadDay(opts) {
             writeDayHistoryToLocal(rawForHistory.date, rawForHistory);
         }
 
-        // Cache the fresh response for quick back/forward switching.
-        try {
-            momDayCache.set(data.date, { at: Date.now(), data });
-        } catch (e) { /* ignore */ }
+        if (!loadStillCurrent()) {
+            finishDayLoadUi(addedCalendarLoading, calendarContainer);
+            return;
+        }
 
         // Detect cancelled and rescheduled appointments (same date, compare previous vs new)
         // Only run when new data looks complete: avoid treating a transient empty/partial API response as "everyone cancelled"
@@ -7157,7 +9430,16 @@ async function loadDay(opts) {
             }
         }
 
+        if (!loadStillCurrent()) {
+            finishDayLoadUi(addedCalendarLoading, calendarContainer);
+            return;
+        }
         applyDayPayloadToUI(data, requestedDate, date, addedCalendarLoading, calendarContainer);
+        if (loadStillCurrent()) {
+            try {
+                momDayCache.set(data.date, { at: Date.now(), data });
+            } catch (e) { /* ignore */ }
+        }
 
         // Prefetch adjacent days so switching is instant.
         setTimeout(() => {
@@ -7170,11 +9452,23 @@ async function loadDay(opts) {
         }, 0);
     } catch (error) {
         finishDayLoadUi(addedCalendarLoading, calendarContainer);
-        showError(error.message);
+        const hadSchedule = !!(currentData && (currentData.events || []).length > 0);
+        const sameDay = !currentData || !currentData.date || currentData.date === requestedDate;
+        if (hadSchedule && sameDay && calendarAlreadyVisible) {
+            showCalendar();
+            hideNoBookingsMessage();
+            showError(uiT(
+                'error.refreshKept',
+                "Couldn't refresh — no connection. The schedule already on screen was left as it was."
+            ));
+            return;
+        }
+        showError(error.message || uiT('error.refreshKept', "Couldn't refresh — no connection. The schedule already on screen was left as it was."));
     }
 }
 
 function refreshDay() {
+    squareBlockForceNext = true;
     const inp = document.getElementById('dateInput');
     const v = inp && inp.value;
     if (v && isCalendarHistoryDay(v)) {
@@ -7257,6 +9551,185 @@ async function undoRoomChange() {
     }
 }
 
+/** Room moves waiting on the server. A slow day refresh must not put the card back. */
+const momPendingRoomEdits = new Map();
+let momPendingRoomToken = 0;
+let momRoomPreviewGen = 0;
+let momDayApplyAuthoritative = false;
+
+function momPaintCalendarKeepingPlace() {
+    if (!currentData) return;
+    const sc = momCalendarTimeLineScrollParent();
+    const top = sc ? sc.scrollTop : 0;
+    const left = sc ? sc.scrollLeft : 0;
+    try { renderCalendar(currentData); } catch (e) { console.warn(e); }
+    try { updateCheckinCheckoutPanels(); } catch (e) { /* ignore */ }
+    if (sc) {
+        sc.scrollTop = top;
+        sc.scrollLeft = left;
+    }
+    requestAnimationFrame(() => {
+        if (sc) {
+            sc.scrollTop = top;
+            sc.scrollLeft = left;
+        }
+        try { updateCurrentTimeLine(); } catch (e) { /* ignore */ }
+    });
+}
+
+function momOverlayPendingRooms(events, authoritative) {
+    if (!events || !momPendingRoomEdits.size) return;
+    for (const ev of events) {
+        const rec = momPendingRoomEdits.get(ev.booking_id);
+        if (!rec) continue;
+        const roomOk = rec.room == null || String(ev.room || '') === String(rec.room);
+        const facialOk = rec.facial == null || String((ev.facial_portion_room || '')).trim() === String(rec.facial);
+        const splitOk = rec.split == null || String((ev.room_split_room || '')).trim() === String(rec.split);
+        if ((roomOk && facialOk && splitOk) || authoritative) {
+            momPendingRoomEdits.delete(ev.booking_id);
+            continue;
+        }
+        if (rec.room != null) {
+            ev.room = rec.room;
+            if (rec.lock !== false) ev.room_locked = true;
+            if (rec.override === true) ev.room_placement_override = true;
+        }
+        if (rec.facial != null) ev.facial_portion_room = rec.facial;
+        if (rec.split != null) ev.room_split_room = rec.split;
+    }
+}
+
+function momBeginPendingRoom(ev, room, extra) {
+    const slice = (extra && extra.room_view_slice) || '';
+    let rec = momPendingRoomEdits.get(ev.booking_id);
+    if (!rec) {
+        rec = {
+            prevRoom: ev.room,
+            prevLocked: ev.room_locked,
+            prevOverride: ev.room_placement_override,
+            prevFacial: ev.facial_portion_room,
+            prevSplit: ev.room_split_room,
+        };
+        momPendingRoomEdits.set(ev.booking_id, rec);
+    }
+    rec.token = ++momPendingRoomToken;
+    rec.gen = momRoomPreviewGen;
+    rec.lock = !(extra && extra.lock === false);
+    if (slice === 'couple_facial' || slice === '02d_facial') {
+        rec.facial = room;
+        ev.facial_portion_room = room;
+    } else if (slice === 'room_split_rest') {
+        rec.split = room;
+        ev.room_split_room = room;
+    } else {
+        rec.room = room;
+        ev.room = room;
+        if (rec.lock) ev.room_locked = true;
+        if (extra && extra._placementOverride) {
+            rec.override = true;
+            ev.room_placement_override = true;
+        }
+    }
+    return rec.token;
+}
+
+function momRoomSpanMs(ev) {
+    const start = calendarLayoutStartMs(ev);
+    const end = eventPhysicalRoomBusyEndMs(ev);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    return [start, end];
+}
+
+function momRoomIntervalsOverlap(a, b) {
+    return a[0] < b[1] && b[0] < a[1];
+}
+
+function momRoomMoveIsFrozen(ev) {
+    if (!ev) return true;
+    if (ev.room_locked === true) return true;
+    if (ev.room_placement_override === true) return true;
+    if (ev.room === 'ADDON') return true;
+    if (ev.arrived_at_1) return true;
+    if (checkinAppointmentStarted(ev)) return true;
+    return false;
+}
+
+/** Move whoever is now overlapping, then the massages after them, without waiting for the save. */
+function momPreviewFollowOnRooms(movedEv) {
+    const events = (currentData && currentData.events) || [];
+    const anchor = momRoomSpanMs(movedEv);
+    if (!anchor || !movedEv) return;
+    const occ = { '0': [], '1': [], '2': [], '3': [], '4': [], '5': [], '6': [], '02D': [] };
+    const occupy = (room, span) => {
+        if (!room || room === 'UNASSIGNED' || room === 'ADDON' || !span) return;
+        if (room === '02D') {
+            occ['02D'].push(span);
+            occ['0'].push(span);
+            occ['2'].push(span);
+            return;
+        }
+        if (occ[room]) occ[room].push(span);
+        if (room === '0' || room === '2') occ['02D'].push(span);
+    };
+    const free = (room, span) => {
+        const list = room === '02D' ? null : (occ[room] || []);
+        if (room === '02D') {
+            return !occ['0'].some((s) => momRoomIntervalsOverlap(s, span))
+                && !occ['2'].some((s) => momRoomIntervalsOverlap(s, span));
+        }
+        return !list.some((s) => momRoomIntervalsOverlap(s, span));
+    };
+    const roomOrder = (ev) => {
+        if (ev.type === 'couple') return ['5', '6', '02D'];
+        const svc = ((ev.service || '') + ' ' + (ev.display_service || '')).toLowerCase();
+        if (svc.includes('facial')) return ['4', '0', '2', '1', '6', '5', '3'];
+        return ['1', '3', '4', '2', '0', '6', '5'];
+    };
+    const flex = [];
+    for (const ev of events) {
+        if (!ev || ev.booking_id === movedEv.booking_id) continue;
+        const span = momRoomSpanMs(ev);
+        if (!span) continue;
+        if (momRoomMoveIsFrozen(ev) || span[1] <= anchor[0]) occupy(ev.room, span);
+        else flex.push([ev, span]);
+    }
+    occupy(movedEv.room, anchor);
+    flex.sort((a, b) => a[1][0] - b[1][0] || (b[1][1] - b[1][0]) - (a[1][1] - a[1][0]));
+    for (const [ev, span] of flex) {
+        const cur = ev.room;
+        let next = (cur && cur !== 'UNASSIGNED' && cur !== 'ADDON' && free(cur, span)) ? cur : null;
+        if (!next) {
+            for (const r of roomOrder(ev)) {
+                if (free(r, span)) { next = r; break; }
+            }
+        }
+        if (!next) next = 'UNASSIGNED';
+        if (String(next) !== String(cur || '')) {
+            momBeginPendingRoom(ev, next, { lock: false });
+        }
+        occupy(next, span);
+    }
+}
+
+function momRollbackPendingRoom(bookingId, token) {
+    const rec = momPendingRoomEdits.get(bookingId);
+    if (!rec || (token != null && rec.token !== token)) return;
+    const gen = rec.gen;
+    const events = (currentData && currentData.events) || [];
+    for (const [id, r] of [...momPendingRoomEdits]) {
+        if (r.gen !== gen) continue;
+        momPendingRoomEdits.delete(id);
+        const ev = events.find((e) => e.booking_id === id);
+        if (!ev) continue;
+        ev.room = r.prevRoom;
+        ev.room_locked = r.prevLocked;
+        ev.room_placement_override = r.prevOverride;
+        ev.facial_portion_room = r.prevFacial;
+        ev.room_split_room = r.prevSplit;
+    }
+    momPaintCalendarKeepingPlace();
+}
+
 /** PUT /api/room — set confirmed:true after user verifies (see putRoomAssignmentWithConfirm). */
 async function putRoomAssignment(bookingId, date, room, options = {}) {
     const body = { booking_id: bookingId, date, room };
@@ -7301,26 +9774,40 @@ async function putRoomAssignmentWithConfirm(bookingId, date, room, extra = {}) {
     if (extra.unlock_room_for_auto) fetchOpts.unlock_room_for_auto = true;
     if (extra.room_view_slice) fetchOpts.room_view_slice = extra.room_view_slice;
 
+    const startedOpen = !!(ev && checkinAppointmentStarted(ev) && !checkinAppointmentFullyFinished(ev));
+    if (startedOpen) fetchOpts.confirmed = true;
+
+    momDiscardStaleDayLoads();
+    let roomToken = null;
+    if (ev && !extra.unlock_room_for_auto) {
+        momRoomPreviewGen++;
+        roomToken = momBeginPendingRoom(ev, room, Object.assign({}, extra, {
+            _placementOverride: placementOverride === true,
+        }));
+        if (!extra.room_view_slice) momPreviewFollowOnRooms(ev);
+        momPaintCalendarKeepingPlace();
+    }
+
     let res = await putRoomAssignment(bookingId, date, room, fetchOpts);
     if (res.status === 409) {
-        let detail = '';
-        try {
-            const data = await res.json();
-            detail = typeof data.detail === 'string' ? data.detail : '';
-        } catch (_) {}
-        const ok = window.confirm(
-            (detail ? detail + '\n\n' : '') +
-            uiT('room.moveConfirm', 'Move this booking to the new room? Only confirm if the client should be moved.')
-        );
-        if (!ok) return res;
+        const finished = !!(ev && checkinAppointmentFullyFinished(ev));
+        const ok = await momDeskConfirm(finished
+            ? uiT('room.moveFinishedConfirm', 'This appointment is finished. Move to the new room anyway?')
+            : uiT('room.moveConfirmShort', 'Move this booking to the new room?'));
+        if (!ok) {
+            momRollbackPendingRoom(bookingId, roomToken);
+            return res;
+        }
         fetchOpts.confirmed = true;
         res = await putRoomAssignment(bookingId, date, room, fetchOpts);
     }
+    if (!res.ok) momRollbackPendingRoom(bookingId, roomToken);
     return res;
 }
 
 /** Apply a GET-/api/day-shaped object after room mutation (voice-test merge + cache + full UI). */
 function applyDayPayloadFromRoomMutationBody(dayRaw) {
+    momDiscardStaleDayLoads();
     let data;
     try {
         data = JSON.parse(JSON.stringify(dayRaw));
@@ -7337,7 +9824,12 @@ function applyDayPayloadFromRoomMutationBody(dayRaw) {
     try {
         momDayCache.set(data.date, { at: Date.now(), data });
     } catch (e) { /* ignore */ }
-    applyDayPayloadToUI(data, data.date, dateForMessages, false, null);
+    momDayApplyAuthoritative = true;
+    try {
+        applyDayPayloadToUI(data, data.date, dateForMessages, false, null);
+    } finally {
+        momDayApplyAuthoritative = false;
+    }
     try {
         updateUndoRoomButton(dateForMessages);
     } catch (e) { /* ignore */ }
@@ -7372,6 +9864,59 @@ function hideError() {
     const errorEl = document.getElementById('errorMessage');
     errorEl.classList.remove('error-message--info');
     errorEl.style.display = 'none';
+}
+
+/** Yes/no card in the page. Avoids the browser confirm, which prints the site address. */
+function momDeskConfirm(message) {
+    return new Promise((resolve) => {
+        let root = document.getElementById('momDeskConfirm');
+        if (!root) {
+            root = document.createElement('div');
+            root.id = 'momDeskConfirm';
+            root.className = 'mom-desk-confirm';
+            root.hidden = true;
+            root.innerHTML =
+                '<div class="mom-desk-confirm-card" role="dialog" aria-modal="true">' +
+                '<p class="mom-desk-confirm-text"></p>' +
+                '<div class="mom-desk-confirm-actions">' +
+                '<button type="button" class="mom-desk-confirm-ok"></button>' +
+                '<button type="button" class="mom-desk-confirm-cancel"></button>' +
+                '</div></div>';
+            document.body.appendChild(root);
+        }
+        const text = root.querySelector('.mom-desk-confirm-text');
+        const ok = root.querySelector('.mom-desk-confirm-ok');
+        const cancel = root.querySelector('.mom-desk-confirm-cancel');
+        text.textContent = message;
+        ok.textContent = uiT('desk.ok', 'OK');
+        cancel.textContent = uiT('desk.cancel', 'Cancel');
+        let settled = false;
+        function finish(val) {
+            if (settled) return;
+            settled = true;
+            root.hidden = true;
+            ok.removeEventListener('click', onOk);
+            cancel.removeEventListener('click', onCancel);
+            document.removeEventListener('keydown', onKey);
+            resolve(val);
+        }
+        function onOk() { finish(true); }
+        function onCancel() { finish(false); }
+        function onKey(e) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                finish(false);
+            } else if (e.key === 'Enter') {
+                e.preventDefault();
+                finish(true);
+            }
+        }
+        ok.addEventListener('click', onOk);
+        cancel.addEventListener('click', onCancel);
+        document.addEventListener('keydown', onKey);
+        root.hidden = false;
+        ok.focus();
+    });
 }
 
 /** Brief non-error banner (reuses #errorMessage with info styling). */
@@ -7980,11 +10525,34 @@ function mountCheckinStaffPoolStrip(payload) {
 function checkinMassageInProgress(ev) {
     if (!ev) return false;
     if (ev.arrived_at_1) return true;
-    if (ev.start_at) {
-        const startMs = new Date(ev.start_at).getTime();
-        if (!Number.isNaN(startMs) && Date.now() >= startMs) return true;
-    }
-    return false;
+    return checkinAppointmentStarted(ev);
+}
+
+function checkinAppointmentStartMs(ev) {
+    if (!ev || !ev.start_at) return NaN;
+    const layout = typeof calendarLayoutStartMs === 'function' ? calendarLayoutStartMs(ev) : NaN;
+    if (Number.isFinite(layout)) return layout;
+    const startMs = new Date(ev.start_at).getTime();
+    return Number.isNaN(startMs) ? NaN : startMs;
+}
+
+function checkinAppointmentEndMs(ev) {
+    if (!ev || !ev.end_at) return NaN;
+    let endMs = new Date(ev.end_at).getTime();
+    if (Number.isNaN(endMs)) return NaN;
+    const neutral = ev._roomViewSlice ? 0 : (typeof effectiveAddonTimeNeutralMinutes === 'function' ? effectiveAddonTimeNeutralMinutes(ev) : 0);
+    if (neutral > 0) endMs -= neutral * 60000;
+    return endMs;
+}
+
+function checkinAppointmentStarted(ev) {
+    const startMs = checkinAppointmentStartMs(ev);
+    return Number.isFinite(startMs) && Date.now() >= startMs;
+}
+
+function checkinAppointmentFullyFinished(ev) {
+    const endMs = checkinAppointmentEndMs(ev);
+    return Number.isFinite(endMs) && Date.now() >= endMs;
 }
 
 /** Square "any available" OR user chose Staff in the masseuse dropdown (same UX as any available). */
@@ -8382,6 +10950,21 @@ function normalizeNoteTextForTherapistMatch(text) {
     return t;
 }
 
+/** First names that are also ordinary words. Count them only when capitalized, or beside another masseuse name. */
+const NOTE_NAME_ORDINARY_WORDS = new Set(['may', 'will', 'art', 'joy', 'hope', 'grace', 'mark', 'bill', 'pat', 'sue', 'faith']);
+
+function noteOrdinaryWordIsMasseuse(text, matchIndex, matched, fnLower, firstNameIndex) {
+    if (!NOTE_NAME_ORDINARY_WORDS.has(fnLower)) return true;
+    const first = matched ? matched.charAt(0) : '';
+    if (first && first !== first.toLowerCase()) return true;
+    const left = text.slice(Math.max(0, matchIndex - 28), matchIndex);
+    const right = text.slice(matchIndex + matched.length, matchIndex + matched.length + 28);
+    const leftWord = (left.match(/([A-Za-z]{3,})\s*$/) || [])[1];
+    const rightWord = (right.match(/^\s*([A-Za-z]{3,})/) || [])[1];
+    const names = new Set((firstNameIndex || []).map((e) => e.fnLower).filter((n) => n && n !== fnLower));
+    return [leftWord, rightWord].some((w) => w && names.has(w.toLowerCase()));
+}
+
 /** Return full therapist names whose first name appears as a whole word in text. */
 function matchTherapistFirstNamesInNoteText(text, firstNameIndex) {
     if (!text || typeof text !== 'string' || !firstNameIndex.length) return [];
@@ -8391,8 +10974,16 @@ function matchTherapistFirstNamesInNoteText(text, firstNameIndex) {
     for (const { full, fnLower } of firstNameIndex) {
         if (fnLower.length < CUSTOMER_REQ_NOTE_NAME_MIN_LEN) continue;
         const esc = fnLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp('\\b' + esc + '\\b', 'i');
-        if (re.test(normalizedText)) {
+        const re = new RegExp('\\b' + esc + '\\b', 'gi');
+        let matched = false;
+        let m;
+        while ((m = re.exec(normalizedText)) !== null) {
+            if (noteOrdinaryWordIsMasseuse(normalizedText, m.index, m[0], fnLower, firstNameIndex)) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
             const k = full.toLowerCase();
             if (!seenFull.has(k)) {
                 seenFull.add(k);
@@ -8472,6 +11063,7 @@ function buildCustomerRequestsSummaryFromEvents(events, therapistsList) {
         const base = {
             booking_id: e.booking_id,
             customer: e.customer || '',
+            customer_id: e.customer_id || '',
             service: svc,
             start_at: e.start_at,
             end_at: e.end_at,
@@ -8613,6 +11205,29 @@ function checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists
 }
 
 /** Dup + note index + customer-request bar lines from current day payload (for check-in / checkout UI). */
+function therapistSlotIsDeskPicked(ev, slot) {
+    if (!ev) return false;
+    return slot === 2 ? ev.therapist_desk_picked_2 === true : ev.therapist_desk_picked === true;
+}
+
+/** Blue = customer asked for this masseuse. Amber = the desk chose them in the dropdown. */
+function therapistSelectFaceClass(kind, isRequested, isPicked) {
+    const prefix = kind === 'checkout' ? 'checkout-therapist-select' : 'checkin-therapist-select';
+    if (isRequested) return ' ' + prefix + '--requested';
+    if (isPicked) return ' ' + prefix + '--picked';
+    return '';
+}
+
+function applyTherapistSelectFace(sel, kind, isRequested, isPicked) {
+    if (!sel) return;
+    const prefix = kind === 'checkout' ? 'checkout-therapist-select' : 'checkin-therapist-select';
+    sel.classList.toggle(prefix + '--requested', !!isRequested);
+    sel.classList.toggle(prefix + '--picked', !!isPicked && !isRequested);
+    if (isRequested) sel.setAttribute('title', uiT('staff.availTurnTipRequestedAria', 'Customer requested this therapist'));
+    else if (isPicked) sel.setAttribute('title', uiT('staff.deskPickedMasseuse', 'Chosen in the dropdown'));
+    else sel.removeAttribute('title');
+}
+
 function getMomCustomerRequestMatchContext() {
     const data = typeof currentData !== 'undefined' ? currentData : null;
     const therapists = data?.therapists || [];
@@ -8903,22 +11518,26 @@ function therapistChangeLeavesCustomerRequest(initial, newVal, ev, therapists, d
     return isRequestedTherapistVal(initial) && !isRequestedTherapistVal(newVal);
 }
 
-/** Confirm string if changing therapist needs OK; null if no confirm. */
+/** Confirm string if changing therapist needs OK; null if no confirm. Started-but-not-finished appointments change freely. */
 function therapistChangeConfirmPrompt(initial, newVal, ev, therapists, dup, noteIdx, crItems, slot = 1) {
     if (newVal === initial) return null;
-    const inProg = !!(ev && checkinMassageInProgress(ev) && newVal !== initial);
+    const finished = !!(ev && checkinAppointmentFullyFinished(ev));
+    const started = !!(ev && checkinAppointmentStarted(ev));
     const leavingRequested = therapistChangeLeavesCustomerRequest(initial, newVal, ev, therapists, dup, noteIdx, crItems, slot);
-    if (!inProg && !leavingRequested) return null;
-    if (inProg && leavingRequested) {
-        return uiT(
-            'checkin.confirmTherapistChangeAfterStartOrOverrideRequest',
-            'This appointment has already started or the client has checked in, and you are changing away from a customer-requested masseuse. Continue anyway?'
-        );
+    if (started && !finished) return null;
+    if (finished) {
+        if (leavingRequested) {
+            return uiT(
+                'checkin.confirmFinishedOverrideRequest',
+                'This appointment is finished. Change away from the requested masseuse anyway?'
+            );
+        }
+        return uiT('checkin.confirmFinishedTherapistChange', 'This appointment is finished. Change masseuse anyway?');
     }
-    if (inProg) {
-        return uiT('checkin.confirmTherapistChangeAfterStart', 'This appointment has already started or the client has checked in. Change therapist anyway?');
+    if (leavingRequested) {
+        return uiT('checkin.confirmOverrideRequestedMasseuse', 'Change away from a customer-requested masseuse?');
     }
-    return uiT('checkin.confirmOverrideRequestedMasseuse', 'Change away from a customer-requested masseuse?');
+    return null;
 }
 
 /**
@@ -9018,7 +11637,7 @@ function renderCustomerRequestsSummary(events, therapistsList) {
         const apptParts = groupItems.map(it => {
             const range = formatTimeRangeSmart(it.start_at, it.display_end_at || it.end_at);
             const custHtml = it.customer
-                ? '<span class="customer-request-customer">' + escapeHtml(customerShortName(it.customer)) + '</span>'
+                ? '<span class="customer-request-customer">' + escapeHtml(customerShortName(it.customer)) + '</span>' + checkoutGoogleReviewStarsHtml(it)
                 : '';
             const svc = escapeHtml(uiCatalogLine(it.service || ''));
             const tags = it.tags instanceof Set ? it.tags : new Set();
@@ -9283,6 +11902,14 @@ function clearCheckinCheckoutDraftGuards() {
 }
 
 let momLoadDayLastRequestedDate = null;
+let momLoadDaySeq = 0;
+let momDeskEditAt = 0;
+
+/** Drop a day refresh that started before this edit, so it cannot paint the old check-in, room, or masseuse. */
+function momDiscardStaleDayLoads() {
+    momLoadDaySeq++;
+    momDeskEditAt = Date.now();
+}
 
 const CHECKIN_CHECKOUT_ARROW_MINUTES = 30;
 function getCheckinCheckoutTimeOptions(mode, dateStr) {
@@ -9331,20 +11958,91 @@ function getCheckinCheckoutTimeOptions(mode, dateStr) {
     return all.map(value => ({ value, label: valueToLabel.get(value) || value }));
 }
 
-/** Local wall clock rounded down to 30 min, clamped to check-in/checkout grid (START_HOUR .. last slot before END_HOUR). */
-function getLocalNowCheckinCheckoutSlotValue() {
-    const now = new Date();
-    const h = now.getHours();
-    const m = now.getMinutes();
-    const flooredMin = m < 30 ? 0 : 30;
-    let slotMin = h * 60 + flooredMin;
+/** Check-in starts and checkout ends together, so a synced clock cannot jump 6:30 → 7:00 past a 6:50 checkout. */
+function mergedCheckinCheckoutTimeOptions(dateStr) {
+    const map = new Map();
+    getCheckinCheckoutTimeOptions('checkin', dateStr).forEach((o) => map.set(o.value, o));
+    getCheckinCheckoutTimeOptions('checkout', dateStr).forEach((o) => map.set(o.value, o));
+    return [...map.values()].sort((a, b) => {
+        const am = minutesFromClockValue(a.value);
+        const bm = minutesFromClockValue(b.value);
+        return (am == null ? 0 : am) - (bm == null ? 0 : bm);
+    });
+}
+
+function checkinCheckoutStepOptions(panelMode, dateStr) {
+    if (isCheckinCheckoutTimeSyncOn()) return mergedCheckinCheckoutTimeOptions(dateStr);
+    return getCheckinCheckoutTimeOptions(panelMode, dateStr);
+}
+
+/** Jump the check-in / check-out clock to the next slot this many minutes ahead. */
+const CHECKIN_CHECKOUT_NEAR_MINUTES = 7;
+
+function minutesFromClockValue(value) {
+    const [h, m] = String(value || '').split(':').map(Number);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+    return h * 60 + m;
+}
+
+function clockValueFromMinutes(slotMin) {
+    const hh = Math.floor(slotMin / 60) % 24;
+    const mm = slotMin % 60;
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+/**
+ * Half-hour slot for "now", clamped to the check-in/checkout grid.
+ * Stays on the current :00/:30 until the next one is within 7 minutes, then moves early.
+ */
+function getLocalNowCheckinCheckoutSlotValue(nowDate) {
+    const now = nowDate instanceof Date ? nowDate : new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const intoHalf = nowMin % 30;
+    const untilNext = intoHalf === 0 ? 30 : 30 - intoHalf;
+    let slotMin = untilNext <= CHECKIN_CHECKOUT_NEAR_MINUTES
+        ? nowMin + untilNext
+        : nowMin - intoHalf;
     const firstSlotMin = START_HOUR * 60;
     const lastSlotMin = (END_HOUR - 1) * 60 + 30;
     if (slotMin < firstSlotMin) slotMin = firstSlotMin;
     if (slotMin > lastSlotMin) slotMin = lastSlotMin;
-    const hh = Math.floor(slotMin / 60);
-    const mm = slotMin % 60;
-    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    return clockValueFromMinutes(slotMin);
+}
+
+/**
+ * Time the panel should show: the slot already reached, or the next check-in/check-out
+ * slot once the clock is within 7 minutes of it (including off-grid starts and ends).
+ */
+function followingCheckinCheckoutSlotValue(mode, nowDate) {
+    const now = nowDate instanceof Date ? nowDate : new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const dateStr = document.getElementById('dateInput')?.value;
+    const options = getCheckinCheckoutTimeOptions(mode, dateStr);
+    let current = null;
+    let next = null;
+    for (const o of options) {
+        const slotMin = minutesFromClockValue(o.value);
+        if (slotMin == null) continue;
+        if (slotMin <= nowMin) current = o.value;
+        else {
+            next = { value: o.value, slotMin };
+            break;
+        }
+    }
+    if (next && next.slotMin - nowMin <= CHECKIN_CHECKOUT_NEAR_MINUTES) return next.value;
+    if (current) return current;
+    return getLocalNowCheckinCheckoutSlotValue(now);
+}
+
+/** Synced panels follow whichever of check-in or check-out is further along, so a 6:50 end is not skipped for the next :00. */
+function syncedCheckinCheckoutFollowValue(nowDate) {
+    const cin = followingCheckinCheckoutSlotValue('checkin', nowDate);
+    const cout = followingCheckinCheckoutSlotValue('checkout', nowDate);
+    const cinMin = minutesFromClockValue(cin);
+    const coutMin = minutesFromClockValue(cout);
+    if (cinMin == null) return cout;
+    if (coutMin == null) return cin;
+    return coutMin >= cinMin ? cout : cin;
 }
 
 function isCheckinCheckoutTimeSyncOn() {
@@ -9388,7 +12086,11 @@ function saveCheckinCheckoutTimeSyncPreference() {
 }
 
 function snapCheckinCheckoutTimeToNow(panelMode) {
-    const target = getLocalNowCheckinCheckoutSlotValue();
+    const target = isCheckinCheckoutTimeSyncOn()
+        ? syncedCheckinCheckoutFollowValue()
+        : (panelMode === 'checkout'
+            ? followingCheckinCheckoutSlotValue('checkout')
+            : followingCheckinCheckoutSlotValue('checkin'));
     if (isCheckinCheckoutTimeSyncOn()) {
         applyCheckinCheckoutSyncedTime(target);
         return;
@@ -9471,6 +12173,9 @@ function calendarReorderCoupleServiceHeadline(text, durationMinutes) {
             }
         }
     }
+    if (!/\bcouples?\b/i.test(raw)) {
+        return `${couplesHead}\n${raw}`;
+    }
     return raw;
 }
 
@@ -9504,6 +12209,15 @@ function formatRoomForPanel(room) {
     return enP;
 }
 
+/** Color-coded circled room number, same mark as an occupied calendar card. */
+function circledRoomMarkHtml(room) {
+    const title = escapeHtml(formatRoomForPanel(room));
+    if (!room || room === 'UNASSIGNED' || room === 'ADDON') {
+        return `<span class="appointment-room-mark room-col-unassigned" title="${title}">—</span>`;
+    }
+    return `<span class="appointment-room-mark ${roomKeyToColumnClass(room)}" title="${title}">${escapeHtml(roomKeyDisplayLabel(room))}</span>`;
+}
+
 function getLocalTimeStringFromISO(isoStr) {
     if (!isoStr) return null;
     const d = new Date(isoStr);
@@ -9528,25 +12242,43 @@ function getCheckoutServiceEndMs(ev) {
     return raw - neutral * 60000;
 }
 
+/** Checkout list uses :00 and :30. Ends within this many minutes of one of those stay on that slot (7:35 stays with 7:30). */
+const CHECKOUT_SLOT_SNAP_MINUTES = 8;
+
 /**
- * If service end is within 5 minutes of the next :00 or :30 (local), snap up to that boundary.
- * Keeps checkout on the half-hour grid (e.g. 5:25 → 5:30) so sync with check-in time does not hide rows.
+ * Snap a service end onto the nearest :00 or :30 when it is within CHECKOUT_SLOT_SNAP_MINUTES.
+ * 7:22–7:38 stay with 7:30; 7:45 stays its own time so the arrows still stop there.
  */
 function snapCheckoutServiceEndMsIfNearHalfHour(ms) {
     if (ms == null || !Number.isFinite(ms)) return ms;
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return ms;
-    const boundaryDate = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), 0, 0, 0);
-    const m = d.getMinutes();
-    if (m < 30) boundaryDate.setMinutes(30);
-    else {
-        boundaryDate.setHours(boundaryDate.getHours() + 1);
-        boundaryDate.setMinutes(0);
+    const prev = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), 0, 0, 0);
+    const next = new Date(prev.getTime());
+    if (d.getMinutes() < 30) {
+        next.setMinutes(30);
+    } else {
+        prev.setMinutes(30);
+        next.setHours(next.getHours() + 1);
+        next.setMinutes(0);
     }
-    const boundary = boundaryDate.getTime();
-    const diffMin = (boundary - ms) / 60000;
-    if (diffMin > 0 && diffMin <= 5) return boundary;
+    const diffPrev = Math.abs(ms - prev.getTime()) / 60000;
+    const diffNext = Math.abs(ms - next.getTime()) / 60000;
+    if (diffPrev <= CHECKOUT_SLOT_SNAP_MINUTES && diffPrev <= diffNext) return prev.getTime();
+    if (diffNext <= CHECKOUT_SLOT_SNAP_MINUTES) return next.getTime();
     return ms;
+}
+
+/** Map a dropdown HH:MM onto the checkout slot it belongs to. */
+function snapCheckoutClockToSlotValue(timeStr) {
+    if (!timeStr) return timeStr;
+    const parts = String(timeStr).split(':');
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return timeStr;
+    const snapped = snapCheckoutServiceEndMsIfNearHalfHour(new Date(2000, 0, 1, h, m, 0, 0).getTime());
+    const d = new Date(snapped);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 /** Local time string for checkout dropdown + row bucketing — uses service end, not Square padding after massage. */
@@ -9574,7 +12306,7 @@ function getCheckoutDisplayEndDateString(ev) {
 /**
  * Checkout panel slot (local date + HH:MM) used to bucket events into the time dropdown.
  * Uses service end (Square end minus add-on-neutral minutes) so 5 min Square padding does not push to :05.
- * Ends within 5 minutes of the next :00 or :30 snap to that boundary (aligned with half-hour check-in grid).
+ * Ends within 8 minutes of a :00 or :30 stay on that slot so a 7:35 finish shows with 7:30.
  */
 function getCheckoutPanelSlotDateAndTime(ev) {
     const raw = getCheckoutServiceEndMs(ev);
@@ -9625,6 +12357,38 @@ function getEventsAtStartTime(events, dateStr, timeStr) {
         const t = getLocalTimeStringFromISO(ev.start_at);
         return d === dateStr && t === timeStr;
     });
+}
+
+/** Checked-in guests first, earliest arrival at the top. Waiting guests keep their current order underneath. */
+function sortCheckinPanelByArrival(items) {
+    const indexed = items.map((ev, i) => ({ ev, i }));
+    indexed.sort((a, b) => {
+        const aMs = a.ev.arrived_at_1 ? new Date(a.ev.arrived_at_1).getTime() : NaN;
+        const bMs = b.ev.arrived_at_1 ? new Date(b.ev.arrived_at_1).getTime() : NaN;
+        const aIn = Number.isFinite(aMs);
+        const bIn = Number.isFinite(bMs);
+        if (aIn && bIn && aMs !== bMs) return aMs - bMs;
+        if (aIn !== bIn) return aIn ? -1 : 1;
+        return a.i - b.i;
+    });
+    return indexed.map((row) => row.ev);
+}
+
+/** On-time checkouts first. Late arrivals go last, earlier finish above a later one. */
+function sortCheckoutPanelLateLast(items) {
+    const indexed = items.map((ev, i) => ({ ev, i }));
+    indexed.sort((a, b) => {
+        const aLate = !!appointmentLateFacts(a.ev);
+        const bLate = !!appointmentLateFacts(b.ev);
+        if (aLate !== bLate) return aLate ? 1 : -1;
+        if (aLate && bLate) {
+            const aEnd = getCheckoutServiceEndMs(a.ev);
+            const bEnd = getCheckoutServiceEndMs(b.ev);
+            if (Number.isFinite(aEnd) && Number.isFinite(bEnd) && aEnd !== bEnd) return aEnd - bEnd;
+        }
+        return a.i - b.i;
+    });
+    return indexed.map((row) => row.ev);
 }
 
 function getEventsAtEndTime(events, dateStr, timeStr) {
@@ -9718,46 +12482,118 @@ function getDurationMinutes(ev) {
     const end = new Date(ev.end_at).getTime();
     const neutral = effectiveAddonTimeNeutralMinutes(ev);
     const netEnd = end - neutral * 60000;
-    return Math.max(0, Math.round((netEnd - start) / 60000));
+    let mins = Math.max(0, Math.round((netEnd - start) / 60000));
+    const early = appointmentEarlyFacts(ev);
+    if (early && early.mins > 0) mins += early.mins;
+    const late = appointmentLateFacts(ev);
+    if (late && !late.cut && late.mins > 0) mins -= late.mins;
+    return Math.max(0, mins);
+}
+
+function checkinCheckoutSelectIsBehind(mode, target) {
+    const selectId = mode === 'checkin' ? 'checkinTimeSelect' : 'checkoutTimeSelect';
+    const sel = document.getElementById(selectId);
+    if (!sel) return false;
+    if (!sel.value) return true;
+    const cur = mode === 'checkout' ? snapCheckoutClockToSlotValue(sel.value) : sel.value;
+    const curMin = minutesFromClockValue(cur);
+    const targetMin = minutesFromClockValue(target);
+    if (curMin == null || targetMin == null) return false;
+    return curMin < targetMin;
+}
+
+/** If a panel is still on an earlier slot, move it to the closest check-in or check-out time. */
+function followOpenCheckinCheckoutToNearTime() {
+    const dateInput = document.getElementById('dateInput');
+    if (!dateInput || dateInput.value !== getTodayLocal()) return;
+    const checkinPanel = document.getElementById('checkinPanel');
+    const checkoutPanel = document.getElementById('checkoutPanel');
+    const cinVis = checkinPanel && checkinPanel.style.display !== 'none';
+    const coutVis = checkoutPanel && checkoutPanel.style.display !== 'none';
+    if (!cinVis && !coutVis) return;
+    if (Date.now() - momCheckinCheckoutManualStepAt < 120000) return;
+    if (isEditingInsideCheckinCheckoutPanel(checkinPanel) || isEditingInsideCheckinCheckoutPanel(checkoutPanel)) return;
+    if (momCheckinPanelDraftBookingIds.size > 0 || momCheckoutPanelDraftBookingIds.size > 0) return;
+
+    if (isCheckinCheckoutTimeSyncOn() && cinVis && coutVis) {
+        const target = syncedCheckinCheckoutFollowValue();
+        if (checkinCheckoutSelectIsBehind('checkin', target) || checkinCheckoutSelectIsBehind('checkout', target)) {
+            applyCheckinCheckoutSyncedTime(target);
+        }
+        return;
+    }
+    if (cinVis) {
+        const target = followingCheckinCheckoutSlotValue('checkin');
+        if (checkinCheckoutSelectIsBehind('checkin', target)) {
+            fillTimeSelect('checkinTimeSelect', target, 'checkin');
+            const sel = document.getElementById('checkinTimeSelect');
+            renderCheckinPanelList(sel ? sel.value : target);
+        }
+    }
+    if (coutVis) {
+        const target = followingCheckinCheckoutSlotValue('checkout');
+        if (checkinCheckoutSelectIsBehind('checkout', target)) {
+            fillTimeSelect('checkoutTimeSelect', target, 'checkout');
+            const sel = document.getElementById('checkoutTimeSelect');
+            renderCheckoutPanelList(sel ? sel.value : target);
+        }
+    }
 }
 
 let checkinCheckoutAutoTimer = null;
+/** Arrow and dropdown moves hold the clock so auto-follow does not jump past the checkout just opened. */
+let momCheckinCheckoutManualStepAt = 0;
+
 function scheduleCheckoutPopupWhenDue() {
     if (checkinCheckoutAutoTimer) clearTimeout(checkinCheckoutAutoTimer);
     const dateInput = document.getElementById('dateInput');
     const selectedDate = dateInput?.value;
     const today = getTodayLocal();
     if (selectedDate !== today) return;
+    followOpenCheckinCheckoutToNearTime();
     const now = new Date();
     const nowMin = now.getHours() * 60 + now.getMinutes();
-    const options = getCheckinCheckoutTimeOptions('checkout', selectedDate);
-    let triggerMs = null;
-    let targetTimeStr = null;
-    for (const o of options) {
-        const [h, m] = o.value.split(':').map(Number);
-        const slotMin = h * 60 + m;
-        const showAtMin = slotMin - 8;
-        if (showAtMin > nowMin) {
-            const showAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(showAtMin / 60), showAtMin % 60, 0, 0);
-            triggerMs = Math.max(0, showAt.getTime() - now.getTime());
-            targetTimeStr = o.value;
-            break;
+    let soonestMin = null;
+    ['checkin', 'checkout'].forEach((mode) => {
+        const options = getCheckinCheckoutTimeOptions(mode, selectedDate);
+        for (const o of options) {
+            const slotMin = minutesFromClockValue(o.value);
+            if (slotMin == null) continue;
+            const showAtMin = slotMin - CHECKIN_CHECKOUT_NEAR_MINUTES;
+            if (showAtMin > nowMin) {
+                if (soonestMin == null || showAtMin < soonestMin) soonestMin = showAtMin;
+                break;
+            }
         }
-    }
-    if (triggerMs == null || !targetTimeStr) {
+    });
+    if (soonestMin == null) {
         checkinCheckoutAutoTimer = setTimeout(scheduleCheckoutPopupWhenDue, 60 * 1000);
         return;
     }
+    const showAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(soonestMin / 60), soonestMin % 60, 0, 0);
+    const triggerMs = Math.max(0, showAt.getTime() - now.getTime());
     checkinCheckoutAutoTimer = setTimeout(() => {
-        showCheckoutPanel(targetTimeStr);
-        const checkinPanel = document.getElementById('checkinPanel');
-        if (checkinPanel && checkinPanel.style.display === 'none') {
-            showCheckinPanel(targetTimeStr);
+        const dateNow = document.getElementById('dateInput')?.value;
+        if (dateNow === getTodayLocal()) {
+            const cin = followingCheckinCheckoutSlotValue('checkin');
+            const cout = followingCheckinCheckoutSlotValue('checkout');
+            const checkinPanel = document.getElementById('checkinPanel');
+            const checkoutPanel = document.getElementById('checkoutPanel');
+            const cinHidden = !checkinPanel || checkinPanel.style.display === 'none';
+            const coutHidden = !checkoutPanel || checkoutPanel.style.display === 'none';
+            if (isCheckinCheckoutTimeSyncOn()) {
+                const slot = syncedCheckinCheckoutFollowValue();
+                if (cinHidden || coutHidden) {
+                    showCheckinPanel(slot);
+                    showCheckoutPanel(slot);
+                }
+            } else {
+                if (coutHidden) showCheckoutPanel(cout);
+                if (cinHidden) showCheckinPanel(cin);
+            }
+            followOpenCheckinCheckoutToNearTime();
+            syncCheckinCheckoutToggleButton();
         }
-        if (isCheckinCheckoutTimeSyncOn()) {
-            applyCheckinCheckoutSyncedTime(targetTimeStr);
-        }
-        syncCheckinCheckoutToggleButton();
         scheduleCheckoutPopupWhenDue();
     }, triggerMs);
 }
@@ -9770,6 +12606,7 @@ function fillTimeSelect(selectId, currentValue, mode, opts) {
     let pick = currentValue;
     const preservePick = !!(opts && opts.preservePick);
 
+    if (mode === 'checkout' && pick) pick = snapCheckoutClockToSlotValue(pick);
     if (!preservePick && mode === 'checkout' && dateStr && currentData && currentData.events) {
         const hasItems = (t) => t && getEventsAtEndTime(currentData.events, dateStr, t).length > 0;
         if (!hasItems(pick)) {
@@ -10522,6 +13359,639 @@ function loadCustomerDeskNotesHistoryInto(container, customerId) {
         });
 }
 
+/** Calendar / room busy start. Early arrivals begin before the scheduled start. */
+function calendarLayoutStartMs(apt) {
+    if (!apt || !apt.start_at) return NaN;
+    const scheduled = new Date(apt.start_at).getTime();
+    if (apt.early_start_at) {
+        const early = new Date(apt.early_start_at).getTime();
+        if (Number.isFinite(early) && Number.isFinite(scheduled) && early < scheduled) return early;
+    }
+    return scheduled;
+}
+
+/** Saved late arrival: minutes after scheduled start, and whether the finish stays on the schedule. */
+function appointmentLateFacts(apt) {
+    if (!apt || !apt.late_start_at || !apt.start_at || !apt.end_at) return null;
+    const start = new Date(apt.start_at);
+    const late = new Date(apt.late_start_at);
+    const endWall = new Date(apt.end_at);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(late.getTime()) || Number.isNaN(endWall.getTime())) return null;
+    const mins = Math.round((late.getTime() - start.getTime()) / 60000);
+    if (mins <= 0) return null;
+    const cut = apt.late_cut === true;
+    const cause = apt.late_cause === 'guest' || apt.late_cause === 'us' ? apt.late_cause : '';
+    let end = endWall;
+    const neutral = typeof effectiveAddonTimeNeutralMinutes === 'function' ? effectiveAddonTimeNeutralMinutes(apt) : 0;
+    if (neutral > 0) end = new Date(endWall.getTime() - neutral * 60000);
+    const startLbl = lateClockLabel(late);
+    const endLbl = lateClockLabel(end);
+    const why = cause === 'guest'
+        ? uiT('checkin.lateGuestTitle', 'Guest arrived late.')
+        : (cause === 'us' ? uiT('checkin.lateUsTitle', 'Running behind.') : '');
+    const title = (why ? why + ' ' : '') + (cut
+        ? uiTParams('calendar.lateTitleCut', { start: startLbl, end: endLbl }, 'Late start {start}. Ends on schedule at {end} (time cut).')
+        : uiTParams('calendar.lateTitleExtend', { start: startLbl, end: endLbl }, 'Late start {start}. Full service, ends {end}.'));
+    const summary = cut
+        ? uiTParams('checkin.lateEndsCut', { time: endLbl }, 'ends {time} · cut')
+        : uiTParams('checkin.lateEnds', { time: endLbl }, 'ends {time}');
+    return { mins, cut, late, end, title, summary, startLbl, cause };
+}
+
+/** "5:00 PM" — minutes always shown so a late start is obvious. */
+function lateClockLabel(d) {
+    const dt = d instanceof Date ? d : new Date(d);
+    if (Number.isNaN(dt.getTime())) return '';
+    return dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function lateCardNoteHtml(facts) {
+    if (!facts) return '';
+    const word = facts.cause === 'guest'
+        ? uiT('checkin.lateGuestShort', 'Guest Late')
+        : uiT('checkin.late', 'Late');
+    let h = facts.late.getHours() % 12;
+    if (h === 0) h = 12;
+    const startHm = h + ':' + String(facts.late.getMinutes()).padStart(2, '0');
+    const endBit = facts.cut
+        ? (uiT('checkin.lateEndsWord', 'ends') + ' ' + lateClockLabel(facts.end))
+        : ('→ ' + lateClockLabel(facts.end));
+    return '<span class="appointment-late-note-line">' + escapeHtml(word + ' ' + startHm + ' ' + endBit) + '</span>';
+}
+
+/** 5-minute started-at choices after the scheduled start, shown as "5:00 PM". */
+function lateStartOptionsHtml(ev, selectedHhmm) {
+    const start = new Date(ev.start_at);
+    if (Number.isNaN(start.getTime())) return '';
+    const startMin = start.getHours() * 60 + start.getMinutes();
+    const selected = selectedHhmm || '';
+    const seen = new Set();
+    const opts = [];
+    function add(totalMin) {
+        const wrapped = ((totalMin % (24 * 60)) + 24 * 60) % (24 * 60);
+        const h = Math.floor(wrapped / 60);
+        const m = wrapped % 60;
+        const val = String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+        if (seen.has(val)) return;
+        seen.add(val);
+        const d = new Date(start.getFullYear(), start.getMonth(), start.getDate(), h, m, 0, 0);
+        opts.push({
+            sort: totalMin,
+            html: '<option value="' + val + '"' + (val === selected ? ' selected' : '') + '>' + escapeHtml(lateClockLabel(d)) + '</option>',
+        });
+    }
+    if (selected) {
+        const parts = selected.split(':');
+        const sh = parseInt(parts[0], 10);
+        const sm = parseInt(parts[1], 10);
+        if (Number.isFinite(sh) && Number.isFinite(sm)) add(sh * 60 + sm);
+    }
+    for (let t = startMin + 5; t <= startMin + 180; t += 5) add(t);
+    opts.sort((a, b) => a.sort - b.sort);
+    return opts.map((o) => o.html).join('');
+}
+
+function lateSavedSummaryHtml(ev) {
+    const f = appointmentLateFacts(ev);
+    if (!f) return '';
+    return `<span class="checkin-late-saved" title="${escapeHtml(f.title)}">${escapeHtml('LATE ' + f.startLbl + ' · ' + f.summary)}</span>`;
+}
+
+function lateIsoFromHhmm(ev, hhmm) {
+    if (!ev || !ev.start_at || !hhmm) return null;
+    const base = new Date(ev.start_at);
+    if (Number.isNaN(base.getTime())) return null;
+    const parts = String(hhmm).split(':');
+    const h = parseInt(parts[0], 10);
+    const m = parseInt(parts[1], 10);
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate(), h, m, 0, 0);
+    return d.toISOString();
+}
+
+function defaultLateHhmm(ev) {
+    const start = new Date(ev.start_at);
+    const now = new Date();
+    const dateStr = document.getElementById('dateInput')?.value;
+    let t = now;
+    if (!dateStr || dateStr !== getTodayLocal() || Number.isNaN(start.getTime()) || now.getTime() <= start.getTime()) {
+        t = new Date(start.getTime() + 15 * 60000);
+    }
+    let mins = t.getHours() * 60 + t.getMinutes();
+    mins = Math.round(mins / 5) * 5;
+    const h = Math.floor(mins / 60) % 24;
+    const m = mins % 60;
+    return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+}
+
+function lateHhmmFromSaved(ev) {
+    if (!ev || !ev.late_start_at) return '';
+    const d = new Date(ev.late_start_at);
+    if (Number.isNaN(d.getTime())) return '';
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+/** Scheduled service end before a “let them finish” extension already saved on this visit. */
+function lateScheduledFinish(ev) {
+    const end = new Date(ev.end_at);
+    if (Number.isNaN(end.getTime())) return null;
+    const neutral = typeof effectiveAddonTimeNeutralMinutes === 'function' ? effectiveAddonTimeNeutralMinutes(ev) : 0;
+    if (neutral > 0) end.setTime(end.getTime() - neutral * 60000);
+    const saved = appointmentLateFacts(ev);
+    if (saved && !saved.cut) end.setTime(end.getTime() - saved.mins * 60000);
+    return end;
+}
+
+function latePreviewSummary(ev, hhmm, cut) {
+    const iso = lateIsoFromHhmm(ev, hhmm);
+    if (!iso) return '';
+    const start = new Date(ev.start_at);
+    const late = new Date(iso);
+    const mins = Math.round((late.getTime() - start.getTime()) / 60000);
+    if (!Number.isFinite(mins) || mins <= 0) return '';
+    const baseEnd = lateScheduledFinish(ev);
+    if (!baseEnd) return '';
+    const finish = cut ? baseEnd : new Date(baseEnd.getTime() + mins * 60000);
+    const timeLbl = lateClockLabel(finish);
+    return cut
+        ? uiTParams('checkin.lateEndsCut', { time: timeLbl }, 'ends {time} · cut')
+        : uiTParams('checkin.lateEnds', { time: timeLbl }, 'ends {time}');
+}
+
+function checkinLateEditorHtml(ev, opts) {
+    const disabled = !!(opts && opts.disabled);
+    const on = !!(ev && ev.late_start_at && appointmentLateFacts(ev));
+    const hhmm = on ? lateHhmmFromSaved(ev) : '';
+    const cut = on && ev.late_cut === true;
+    const dis = disabled ? ' disabled' : '';
+    const lateLbl = escapeHtml(uiT('checkin.late', 'Late'));
+    const lateTitle = escapeHtml(uiT('checkin.lateTitle', 'Customer arrived late'));
+    const endLbl = escapeHtml(uiT('checkin.lateEndOnTime', 'End on time'));
+    const endTitle = escapeHtml(uiT('checkin.lateEndOnTimeTitle', 'Still finish at the scheduled time (shorter service)'));
+    const checkedIn = !!(ev && ev.arrived_at_1);
+    const startTitle = escapeHtml(checkedIn
+        ? uiT('checkin.lateStartTitle', 'Time they actually started')
+        : uiT('checkin.lateEstStartTitle', 'Estimated start until they check in'));
+    const summary = on ? latePreviewSummary(ev, hhmm, cut) : '';
+    const startedLbl = escapeHtml(checkedIn
+        ? uiT('checkin.lateStarted', 'Started')
+        : uiT('checkin.lateEstStart', 'Est. Start'));
+    const cause = on && (ev.late_cause === 'guest' || ev.late_cause === 'us') ? ev.late_cause : '';
+    const guestLbl = escapeHtml(uiT('checkin.lateGuest', 'Guest'));
+    const usLbl = escapeHtml(uiT('checkin.lateUs', 'Us behind'));
+    const guestTitle = escapeHtml(uiT('checkin.lateGuestTitle', 'Guest arrived late'));
+    const usTitle = escapeHtml(uiT('checkin.lateUsTitle', 'We are running behind'));
+    const hide = !!(opts && opts.hidden);
+    return `<div class="checkin-late-box${on ? ' checkin-late-box--on' : ''}${cause === 'us' ? ' checkin-late-box--us' : ''}" data-booking-id="${escapeHtml(ev.booking_id)}"${hide ? ' hidden' : ''}>
+        <label class="checkin-late-toggle" title="${lateTitle}"><input type="checkbox" class="checkin-late-cb"${on ? ' checked' : ''}${dis} /> ${lateLbl}</label>
+        <span class="checkin-late-cause"${on ? '' : ' hidden'}>
+            <button type="button" class="checkin-late-cause-btn${cause === 'guest' ? ' is-on' : ''}" data-cause="guest" title="${guestTitle}"${dis}>${guestLbl}</button>
+            <button type="button" class="checkin-late-cause-btn checkin-late-cause-btn--us${cause === 'us' ? ' is-on' : ''}" data-cause="us" title="${usTitle}"${dis}>${usLbl}</button>
+        </span>
+        <label class="checkin-late-start-wrap" title="${startTitle}"${on ? '' : ' hidden'}><span class="checkin-late-start-k">${startedLbl}</span><select class="checkin-late-time"${dis}>${lateStartOptionsHtml(ev, hhmm)}</select></label>
+        <label class="checkin-late-cut-label" title="${endTitle}"${on ? '' : ' hidden'}><input type="checkbox" class="checkin-late-cut"${cut ? ' checked' : ''}${dis} /> ${endLbl}</label>
+        <span class="checkin-late-result"${on ? '' : ' hidden'}>${escapeHtml(summary)}</span>
+    </div>`;
+}
+
+async function refreshAfterLateSave(bookingId) {
+    await loadDay({ soft: true });
+    const modal = document.getElementById('appointmentDetailModal');
+    if (!modal || modal.style.display === 'none' || modal.dataset.bookingId !== bookingId) return;
+    const fresh = (currentData && currentData.events || []).find((e) => e.booking_id === bookingId);
+    if (fresh) await showAppointmentDetailModal(fresh);
+}
+
+async function putAppointmentLate(bookingId, date, lateStartIso, lateCut, lateCause) {
+    const cause = lateCause === 'guest' || lateCause === 'us' ? lateCause : null;
+    const res = await fetch('/api/booking/late', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            booking_id: bookingId,
+            date,
+            late_start_at: lateStartIso || null,
+            late_cut: !!lateCut,
+            late_cause: cause,
+        }),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const detail = err && err.detail;
+        alert(typeof detail === 'string' ? detail : uiT('checkin.lateSaveFailed', 'Could not save late start.'));
+        return false;
+    }
+    return true;
+}
+
+function bindLateEditors(root, events) {
+    if (!root) return;
+    root.querySelectorAll('.checkin-late-box').forEach((box) => {
+        const bid = box.dataset.bookingId;
+        const ev = (events || []).find((e) => e.booking_id === bid);
+        if (!ev) return;
+        const cb = box.querySelector('.checkin-late-cb');
+        const timeEl = box.querySelector('.checkin-late-time');
+        const startWrap = box.querySelector('.checkin-late-start-wrap');
+        const cutEl = box.querySelector('.checkin-late-cut');
+        const cutLabel = box.querySelector('.checkin-late-cut-label');
+        const resultEl = box.querySelector('.checkin-late-result');
+        const causeEl = box.querySelector('.checkin-late-cause');
+        function selectedCause() {
+            const onBtn = causeEl && causeEl.querySelector('.checkin-late-cause-btn.is-on');
+            const cause = onBtn && onBtn.dataset.cause;
+            return cause === 'guest' || cause === 'us' ? cause : null;
+        }
+        function showExtras(show) {
+            box.classList.toggle('checkin-late-box--on', show);
+            const lateRow = box.closest('.checkin-checkout-row');
+            if (lateRow) {
+                const checked = !!lateRow.querySelector('.checkin-done-cb')?.checked;
+                const early = lateRow.classList.contains('checkin-row-early');
+                lateRow.classList.toggle('checkin-row-ontime', !show && checked && !early);
+            }
+            const pair = box.closest('.checkin-arrival-row');
+            const other = pair && pair.querySelector('.checkin-early-box');
+            if (other) other.hidden = !!show;
+            if (startWrap) startWrap.hidden = !show;
+            if (causeEl) causeEl.hidden = !show;
+            if (cutLabel) cutLabel.hidden = !show;
+            if (resultEl) resultEl.hidden = !show;
+        }
+        function paintResult() {
+            if (!resultEl || !timeEl) return;
+            const text = latePreviewSummary(ev, timeEl.value, !!(cutEl && cutEl.checked));
+            resultEl.textContent = text;
+            resultEl.hidden = !text;
+        }
+        async function saveFromBox() {
+            const date = document.getElementById('dateInput')?.value;
+            if (!date || !cb || !timeEl) return;
+            if (!cb.checked) {
+                ev.late_start_at = null;
+                ev.late_cut = false;
+                ev.late_cause = null;
+                void chainArrivalSave(bid, async (isLatest) => {
+                    const ok = await putAppointmentLate(bid, date, null, false);
+                    if (isLatest()) await refreshAfterLateSave(bid);
+                    return ok;
+                });
+                return;
+            }
+            const hhmm = timeEl.value;
+            const iso = lateIsoFromHhmm(ev, hhmm);
+            const start = new Date(ev.start_at).getTime();
+            const lateMs = iso ? new Date(iso).getTime() : NaN;
+            if (!iso || !Number.isFinite(lateMs) || lateMs <= start) {
+                alert(uiT('checkin.lateMustBeAfter', 'Late start has to be after the scheduled start.'));
+                return;
+            }
+            const cause = selectedCause();
+            ev.late_start_at = iso;
+            ev.late_cut = !!(cutEl && cutEl.checked);
+            ev.late_cause = cause;
+            ev.early_start_at = null;
+            const cut = !!(cutEl && cutEl.checked);
+            void chainArrivalSave(bid, async (isLatest) => {
+                const ok = await putAppointmentLate(bid, date, iso, cut, cause);
+                if (isLatest()) await refreshAfterLateSave(bid);
+                return ok;
+            });
+        }
+        cb?.addEventListener('change', () => {
+            if (cb.checked) {
+                const pick = lateHhmmFromSaved(ev) || defaultLateHhmm(ev);
+                if (timeEl && pick) timeEl.value = pick;
+                showExtras(true);
+                paintResult();
+                void saveFromBox();
+            } else {
+                showExtras(false);
+                void saveFromBox();
+            }
+        });
+        timeEl?.addEventListener('input', paintResult);
+        timeEl?.addEventListener('change', () => { void saveFromBox(); });
+        cutEl?.addEventListener('change', () => {
+            paintResult();
+            void saveFromBox();
+        });
+        causeEl?.querySelectorAll('.checkin-late-cause-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const next = btn.classList.contains('is-on') ? '' : btn.dataset.cause;
+                causeEl.querySelectorAll('.checkin-late-cause-btn').forEach((b) => {
+                    b.classList.toggle('is-on', !!next && b.dataset.cause === next);
+                });
+                box.classList.toggle('checkin-late-box--us', next === 'us');
+                void saveFromBox();
+            });
+        });
+    });
+}
+
+/** Saved early start: minutes before the scheduled start. Finish is already earlier on end_at. */
+function appointmentEarlyFacts(apt) {
+    if (!apt || !apt.early_start_at || !apt.start_at || !apt.end_at) return null;
+    if (apt.late_start_at) return null;
+    const start = new Date(apt.start_at);
+    const early = new Date(apt.early_start_at);
+    const endWall = new Date(apt.end_at);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(early.getTime()) || Number.isNaN(endWall.getTime())) return null;
+    const mins = Math.round((start.getTime() - early.getTime()) / 60000);
+    if (mins <= 0) return null;
+    let end = endWall;
+    const neutral = typeof effectiveAddonTimeNeutralMinutes === 'function' ? effectiveAddonTimeNeutralMinutes(apt) : 0;
+    if (neutral > 0) end = new Date(endWall.getTime() - neutral * 60000);
+    const startLbl = lateClockLabel(early);
+    const endLbl = lateClockLabel(end);
+    const title = uiTParams('calendar.earlyTitle', { start: startLbl, end: endLbl }, 'Early start {start}. Full service, ends {end}.');
+    const summary = uiTParams('checkin.lateEnds', { time: endLbl }, 'ends {time}');
+    return { mins, early, end, title, summary, startLbl };
+}
+
+function earlyCardNoteHtml(facts) {
+    if (!facts) return '';
+    const word = uiT('checkin.early', 'Early');
+    let h = facts.early.getHours() % 12;
+    if (h === 0) h = 12;
+    const startHm = h + ':' + String(facts.early.getMinutes()).padStart(2, '0');
+    const line1 = word + ' ' + startHm;
+    const line2 = '→ ' + lateClockLabel(facts.end);
+    return '<span class="appointment-early-note-line">' + escapeHtml(line1) + '</span>'
+        + '<span class="appointment-early-note-line">' + escapeHtml(line2) + '</span>';
+}
+
+function earlyWindowMinutes(ev) {
+    const start = new Date(ev && ev.start_at);
+    if (Number.isNaN(start.getTime())) return null;
+    const startMin = start.getHours() * 60 + start.getMinutes();
+    const end = new Date(ev.end_at);
+    let durMin = Number.isNaN(end.getTime()) ? 60 : Math.round((end.getTime() - start.getTime()) / 60000);
+    const saved = appointmentEarlyFacts(ev);
+    if (saved) durMin += saved.mins;
+    if (durMin < 10) durMin = 60;
+    const maxEarly = Math.max(5, Math.min(180, durMin - 5));
+    return { startMin, maxEarly };
+}
+
+function earlyStartOptionsHtml(ev, selectedHhmm) {
+    const start = new Date(ev.start_at);
+    if (Number.isNaN(start.getTime())) return '';
+    const win = earlyWindowMinutes(ev);
+    if (!win) return '';
+    const startMin = win.startMin;
+    const maxEarly = win.maxEarly;
+    const selected = selectedHhmm || '';
+    const seen = new Set();
+    const opts = [];
+    function add(totalMin) {
+        const wrapped = ((totalMin % (24 * 60)) + 24 * 60) % (24 * 60);
+        const h = Math.floor(wrapped / 60);
+        const m = wrapped % 60;
+        const val = String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+        if (seen.has(val)) return;
+        seen.add(val);
+        const d = new Date(start.getFullYear(), start.getMonth(), start.getDate(), h, m, 0, 0);
+        opts.push({
+            sort: totalMin,
+            html: '<option value="' + val + '"' + (val === selected ? ' selected' : '') + '>' + escapeHtml(lateClockLabel(d)) + '</option>',
+        });
+    }
+    if (selected) {
+        const parts = selected.split(':');
+        const sh = parseInt(parts[0], 10);
+        const sm = parseInt(parts[1], 10);
+        if (Number.isFinite(sh) && Number.isFinite(sm)) add(sh * 60 + sm);
+    }
+    for (let t = startMin - 5; t >= startMin - maxEarly; t -= 5) add(t);
+    opts.sort((a, b) => a.sort - b.sort);
+    return opts.map((o) => o.html).join('');
+}
+
+function earlySavedSummaryHtml(ev) {
+    const f = appointmentEarlyFacts(ev);
+    if (!f) return '';
+    return `<span class="checkin-early-saved" title="${escapeHtml(f.title)}">${escapeHtml('EARLY ' + f.startLbl + ' · ' + f.summary)}</span>`;
+}
+
+function earlyHhmmFromSaved(ev) {
+    if (!ev || !ev.early_start_at) return '';
+    const d = new Date(ev.early_start_at);
+    if (Number.isNaN(d.getTime())) return '';
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function earlyScheduledFinish(ev) {
+    const end = new Date(ev.end_at);
+    if (Number.isNaN(end.getTime())) return null;
+    const neutral = typeof effectiveAddonTimeNeutralMinutes === 'function' ? effectiveAddonTimeNeutralMinutes(ev) : 0;
+    if (neutral > 0) end.setTime(end.getTime() - neutral * 60000);
+    const saved = appointmentEarlyFacts(ev);
+    if (saved) end.setTime(end.getTime() + saved.mins * 60000);
+    return end;
+}
+
+function earlyPreviewSummary(ev, hhmm) {
+    const iso = lateIsoFromHhmm(ev, hhmm);
+    if (!iso) return '';
+    const start = new Date(ev.start_at);
+    const early = new Date(iso);
+    const mins = Math.round((start.getTime() - early.getTime()) / 60000);
+    if (!Number.isFinite(mins) || mins <= 0) return '';
+    const baseEnd = earlyScheduledFinish(ev);
+    if (!baseEnd) return '';
+    const finish = new Date(baseEnd.getTime() - mins * 60000);
+    if (finish.getTime() <= early.getTime()) return '';
+    return uiTParams('checkin.lateEnds', { time: lateClockLabel(finish) }, 'ends {time}');
+}
+
+function defaultEarlyHhmm(ev) {
+    const start = new Date(ev.start_at);
+    const now = new Date();
+    const dateStr = document.getElementById('dateInput')?.value;
+    let t = new Date(start.getTime() - 15 * 60000);
+    if (dateStr && dateStr === getTodayLocal() && !Number.isNaN(start.getTime()) && now.getTime() < start.getTime()) {
+        t = now;
+    }
+    let mins = t.getHours() * 60 + t.getMinutes();
+    mins = Math.round(mins / 5) * 5;
+    const win = earlyWindowMinutes(ev);
+    const startMin = win ? win.startMin : (start.getHours() * 60 + start.getMinutes());
+    if (mins >= startMin) mins = startMin - 5;
+    if (win && mins < startMin - win.maxEarly) mins = startMin - win.maxEarly;
+    if (mins < 0) mins += 24 * 60;
+    const h = Math.floor(mins / 60) % 24;
+    const m = ((mins % 60) + 60) % 60;
+    return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+}
+
+function checkinEarlyEditorHtml(ev, opts) {
+    const disabled = !!(opts && opts.disabled);
+    const on = !!(ev && ev.early_start_at && appointmentEarlyFacts(ev));
+    const hhmm = on ? earlyHhmmFromSaved(ev) : '';
+    const dis = disabled ? ' disabled' : '';
+    const earlyLbl = escapeHtml(uiT('checkin.early', 'Early'));
+    const earlyTitle = escapeHtml(uiT('checkin.earlyTitle', 'Customer started early'));
+    const startTitle = escapeHtml(uiT('checkin.earlyStartTitle', 'Time they actually started'));
+    const summary = on ? earlyPreviewSummary(ev, hhmm) : '';
+    const startedLbl = escapeHtml(uiT('checkin.lateStarted', 'Started'));
+    const hide = !!(opts && opts.hidden);
+    return `<div class="checkin-early-box${on ? ' checkin-early-box--on' : ''}" data-booking-id="${escapeHtml(ev.booking_id)}"${hide ? ' hidden' : ''}>
+        <label class="checkin-early-toggle" title="${earlyTitle}"><input type="checkbox" class="checkin-early-cb"${on ? ' checked' : ''}${dis} /> ${earlyLbl}</label>
+        <label class="checkin-early-start-wrap" title="${startTitle}"${on ? '' : ' hidden'}><span class="checkin-early-start-k">${startedLbl}</span><select class="checkin-early-time"${dis}>${earlyStartOptionsHtml(ev, hhmm)}</select></label>
+        <span class="checkin-early-result"${on ? '' : ' hidden'}>${escapeHtml(summary)}</span>
+    </div>`;
+}
+
+/** One arrival save at a time per booking, so an older 3:05 write cannot land after a newer time or a clear. */
+const momArrivalSaveTail = new Map();
+
+function chainArrivalSave(bookingId, task) {
+    momDiscardStaleDayLoads();
+    const prev = momArrivalSaveTail.get(bookingId) || Promise.resolve();
+    let next;
+    next = prev.catch(() => {}).then(() => task(() => momArrivalSaveTail.get(bookingId) === next));
+    momArrivalSaveTail.set(bookingId, next);
+    return next;
+}
+
+/** Move the on-screen visit to this early start before the day reload, so a refresh cannot paint the old time. */
+function applyLocalEarly(ev, iso) {
+    if (!ev) return;
+    const endMs = new Date(ev.end_at).getTime();
+    const saved = appointmentEarlyFacts(ev);
+    const originalEnd = Number.isFinite(endMs) ? endMs + ((saved && saved.mins) || 0) * 60000 : null;
+    ev.early_start_at = iso || null;
+    if (iso) {
+        ev.late_start_at = null;
+        ev.late_cut = false;
+        ev.late_cause = null;
+    }
+    if (originalEnd != null) {
+        if (!iso) {
+            ev.end_at = new Date(originalEnd).toISOString();
+        } else {
+            const startMs = new Date(ev.start_at).getTime();
+            const earlyMs = new Date(iso).getTime();
+            const mins = Math.round((startMs - earlyMs) / 60000);
+            if (Number.isFinite(mins) && mins > 0) {
+                ev.end_at = new Date(originalEnd - mins * 60000).toISOString();
+            }
+        }
+    }
+    try {
+        if (currentData && typeof renderCalendar === 'function') {
+            const sc = typeof momCalendarTimeLineScrollParent === 'function' ? momCalendarTimeLineScrollParent() : null;
+            const top = sc ? sc.scrollTop : 0;
+            const left = sc ? sc.scrollLeft : 0;
+            renderCalendar(currentData);
+            if (sc) {
+                sc.scrollTop = top;
+                sc.scrollLeft = left;
+            }
+        }
+    } catch (e) { /* ignore */ }
+}
+
+async function putAppointmentEarly(bookingId, date, earlyStartIso) {
+    const res = await fetch('/api/booking/early', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            booking_id: bookingId,
+            date,
+            early_start_at: earlyStartIso || null,
+        }),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const detail = err && err.detail;
+        alert(typeof detail === 'string' ? detail : uiT('checkin.earlySaveFailed', 'Could not save early start.'));
+        return false;
+    }
+    return true;
+}
+
+function bindEarlyEditors(root, events) {
+    if (!root) return;
+    root.querySelectorAll('.checkin-early-box').forEach((box) => {
+        const bid = box.dataset.bookingId;
+        const ev = (events || []).find((e) => e.booking_id === bid);
+        if (!ev) return;
+        const cb = box.querySelector('.checkin-early-cb');
+        const timeEl = box.querySelector('.checkin-early-time');
+        const startWrap = box.querySelector('.checkin-early-start-wrap');
+        const resultEl = box.querySelector('.checkin-early-result');
+        function showExtras(show) {
+            box.classList.toggle('checkin-early-box--on', show);
+            const row = box.closest('.checkin-checkout-row');
+            if (row) {
+                row.classList.toggle('checkin-row-early', show);
+                const checked = !!row.querySelector('.checkin-done-cb')?.checked;
+                const late = row.classList.contains('checkin-row-late');
+                row.classList.toggle('checkin-row-ontime', !show && checked && !late);
+            }
+            const pair = box.closest('.checkin-arrival-row');
+            const other = pair && pair.querySelector('.checkin-late-box');
+            if (other) other.hidden = !!show;
+            if (startWrap) startWrap.hidden = !show;
+            if (resultEl) resultEl.hidden = !show;
+        }
+        function paintResult() {
+            if (!resultEl || !timeEl) return;
+            const text = earlyPreviewSummary(ev, timeEl.value);
+            resultEl.textContent = text;
+            resultEl.hidden = !text;
+        }
+        async function saveFromBox() {
+            const date = document.getElementById('dateInput')?.value;
+            if (!date || !cb || !timeEl) return;
+            if (!cb.checked) {
+                applyLocalEarly(ev, null);
+                void chainArrivalSave(bid, async (isLatest) => {
+                    const ok = await putAppointmentEarly(bid, date, null);
+                    if (isLatest()) await refreshAfterLateSave(bid);
+                    return ok;
+                });
+                return;
+            }
+            const hhmm = timeEl.value;
+            const iso = lateIsoFromHhmm(ev, hhmm);
+            const start = new Date(ev.start_at).getTime();
+            const earlyMs = iso ? new Date(iso).getTime() : NaN;
+            if (!iso || !Number.isFinite(earlyMs) || earlyMs >= start) {
+                alert(uiT('checkin.earlyMustBeBefore', 'Early start has to be before the scheduled start.'));
+                return;
+            }
+            const preview = earlyPreviewSummary(ev, hhmm);
+            if (!preview) {
+                alert(uiT('checkin.earlyTooEarly', 'That start is too early for this service.'));
+                return;
+            }
+            applyLocalEarly(ev, iso);
+            void chainArrivalSave(bid, async (isLatest) => {
+                const ok = await putAppointmentEarly(bid, date, iso);
+                if (isLatest()) await refreshAfterLateSave(bid);
+                return ok;
+            });
+        }
+        cb?.addEventListener('change', () => {
+            if (cb.checked) {
+                const pick = earlyHhmmFromSaved(ev) || defaultEarlyHhmm(ev);
+                if (timeEl && pick) timeEl.value = pick;
+                showExtras(true);
+                paintResult();
+                void saveFromBox();
+            } else {
+                showExtras(false);
+                void saveFromBox();
+            }
+        });
+        timeEl?.addEventListener('input', paintResult);
+        timeEl?.addEventListener('change', () => { void saveFromBox(); });
+    });
+}
+
 function renderCheckinPanelList(timeStr) {
     const listEl = document.getElementById('checkinPanelList');
     if (!listEl) return;
@@ -10530,6 +14000,7 @@ function renderCheckinPanelList(timeStr) {
     const events = data?.events || [];
     const therapists = data?.therapists || [];
     const items = getEventsAtStartTime(events, dateStr, timeStr);
+    const displayItems = sortCheckinPanelByArrival(items);
     if (!items.length) {
         listEl.innerHTML = '<p class="checkin-checkout-empty">' + escapeHtml(uiT('checkin.empty', 'No appointments at this time.')) + '</p>';
         listEl._momCheckinAssignOrder = [];
@@ -10556,9 +14027,12 @@ function renderCheckinPanelList(timeStr) {
         if (!display || isSlotTherapistUnset(display)) return '';
         if (String(ev.type || '').toLowerCase() === 'couple' && slot === 2) {
             const sec = coupleSlot2CustomerRequestedCanonical(ev, therapists, dup, crItems, massageAvailOrdered);
-            return (sec && therapistNamesMatchForCalendar(display, sec, dup)) ? ' checkin-therapist-select--requested' : '';
+            if (sec && therapistNamesMatchForCalendar(display, sec, dup)) return ' checkin-therapist-select--requested';
+            return therapistSlotIsDeskPicked(ev, slot) ? ' checkin-therapist-select--picked' : '';
         }
-        return checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dup, noteIdx, crItems) ? ' checkin-therapist-select--requested' : '';
+        const requested = checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dup, noteIdx, crItems);
+        if (requested) return ' checkin-therapist-select--requested';
+        return therapistSlotIsDeskPicked(ev, slot) ? ' checkin-therapist-select--picked' : '';
     }
     function syncCheckinTherapistSelectRequestedClass(sel, ev) {
         if (!sel || !ev) return;
@@ -10576,11 +14050,10 @@ function renderCheckinPanelList(timeStr) {
                 isReq = checkinTherapistMatchesCustomerRequestHighlight(v, ev, t0, d0, n0, c0);
             }
         }
-        sel.classList.toggle('checkin-therapist-select--requested', isReq);
-        if (isReq) sel.setAttribute('title', uiT('staff.availTurnTipRequestedAria', 'Customer requested this therapist'));
-        else sel.removeAttribute('title');
+        const picked = !isReq && (therapistSlotIsDeskPicked(ev, slot) || sel.dataset.deskPicked === '1');
+        applyTherapistSelectFace(sel, 'checkin', isReq, picked);
     }
-    listEl.innerHTML = items.map(ev => {
+    listEl.innerHTML = displayItems.map(ev => {
         const name = formatCustomerFirstLastInitial(ev.customer);
         const rawCheckinSvc = uiCatalogLine(
             (ev.display_service && ev.display_service.trim()) ? ev.display_service.trim() : (ev.service || '—')
@@ -10593,12 +14066,13 @@ function renderCheckinPanelList(timeStr) {
             const mainRm = resolveMainRoomForAddonBooking(ev, events);
             const billTitle = escapeHtml(uiT('checkin.addonBillTitle', 'Retail / add-on: charge at checkout with the main massage. No separate check-in, checkout, or room.'));
             const roomHtml = mainRm
-                ? `${escapeHtml(formatRoomForPanel(mainRm))} <span class="checkin-addon-main-room-hint">${escapeHtml(uiT('checkin.addonMainRoomHint', '(main massage)'))}</span>`
-                : escapeHtml(formatRoomForPanel(ev.room));
+                ? `${circledRoomMarkHtml(mainRm)} <span class="checkin-addon-main-room-hint">${escapeHtml(uiT('checkin.addonMainRoomHint', '(main massage)'))}</span>`
+                : circledRoomMarkHtml(ev.room);
             return `<div class="checkin-checkout-row checkin-checkout-row--addon-bill" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}">
             <div class="checkin-checkout-row-info">
                 <span class="checkin-checkout-row-name-wrap">
                     <span class="checkin-checkout-row-name">${escapeHtml(name)}</span>
+                    ${checkoutGoogleReviewStarsHtml(ev)}
                     ${deskNoteQuickButtonHtml(ev, 'checkin')}
                 </span>
                 <span class="checkin-checkout-row-room">${roomHtml}</span>
@@ -10662,27 +14136,39 @@ function renderCheckinPanelList(timeStr) {
             const secondRow = splitActive
                 ? `<div class="checkin-split-follow-row"><div class="checkin-checkout-row-srm"><label>${srm2L}</label><select class="checkin-therapist-select${checkinTherapistSelectRequestedClass(ev, 2)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="2">${opts2}</select></div></div>`
                 : '';
-            srmExtrasBlock = `<div class="checkin-checkout-row-srm-extras-wrap"><div class="checkin-checkout-row-srm-extras checkin-single-row-extras">${srmBlock}<span class="checkin-pressure-wrap"><label>${pressL2}</label><select class="checkin-pressure-select" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}">${pressureOptsHtml}</select></span><label class="checkin-focus-wrap" title="${openFocusT2}"><input type="checkbox" class="checkin-focus-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${focusCount ? 'checked' : ''} aria-label="${openFocusA2}" /><span class="checkin-focus-label">${escapeHtml(focusLabel)}</span></label>${minBlock}${splitChk}</div>${secondRow}${focusListHtml}</div>`;
+            srmExtrasBlock = `<div class="checkin-checkout-row-srm-extras-wrap"><div class="checkin-checkout-row-srm-extras checkin-single-row-extras">${srmBlock}${facialDeskSelectHtml(ev)}<span class="checkin-pressure-wrap"><label>${pressL2}</label><select class="checkin-pressure-select" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}">${pressureOptsHtml}</select></span><label class="checkin-focus-wrap" title="${openFocusT2}"><input type="checkbox" class="checkin-focus-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${focusCount ? 'checked' : ''} aria-label="${openFocusA2}" /><span class="checkin-focus-label">${escapeHtml(focusLabel)}</span></label>${minBlock}${splitChk}</div>${secondRow}${focusListHtml}</div>`;
         }
         const inTitle = escapeHtml(uiT('checkin.inTitle', 'Checked in'));
         const inLbl = escapeHtml(uiT('checkin.in', 'In'));
-        return `<div class="checkin-checkout-row" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}">
+        const lateOn = !!appointmentLateFacts(ev);
+        const earlyOn = !!appointmentEarlyFacts(ev);
+        const lateBox = checkinLateEditorHtml(ev, { hidden: earlyOn });
+        const earlyBox = checkinEarlyEditorHtml(ev, { hidden: lateOn });
+        const lateRowCls = appointmentLateFacts(ev) ? ' checkin-row-late' : '';
+        const earlyRowCls = appointmentEarlyFacts(ev) ? ' checkin-row-early' : '';
+        const ontimeRowCls = (checkedIn && !lateRowCls && !earlyRowCls) ? ' checkin-row-ontime' : '';
+        return `<div class="checkin-checkout-row${lateRowCls}${earlyRowCls}${ontimeRowCls}" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}">
             <div class="checkin-checkout-row-done">
                 <label class="checkin-checkout-done-label" title="${inTitle}"><input type="checkbox" class="checkin-done-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${checkedIn ? 'checked' : ''} /> ${inLbl}</label>
             </div>
             <div class="checkin-checkout-row-info">
                 <span class="checkin-checkout-row-name-wrap">
                     <span class="checkin-checkout-row-name">${escapeHtml(name)}</span>
+                    ${checkoutGoogleReviewStarsHtml(ev)}
                     ${deskNoteQuickButtonHtml(ev, 'checkin')}
                 </span>
-                <span class="checkin-checkout-row-room">${escapeHtml(formatRoomForPanel(ev.room))}</span>
+                <span class="checkin-checkout-row-room">${circledRoomMarkHtml(ev.room)}</span>
                 <span class="checkin-checkout-row-service">${escapeHtml(service)}${bianStoneCheckinHtml}</span>
                 <span class="checkin-checkout-row-length">${duration}</span>
+                <div class="checkin-arrival-row">${lateBox}${earlyBox}</div>
             </div>
             ${srmExtrasBlock}
         </div>`;
     }).join('');
     bindDeskNoteQuickButtons(listEl, dateStr, 'checkin');
+    bindLateEditors(listEl, items);
+    bindEarlyEditors(listEl, items);
+    bindFacialDeskSelects(listEl);
     listEl.querySelectorAll('.checkin-therapist-select').forEach(sel => {
         const bid = sel.dataset.bookingId;
         const slot = parseInt(sel.dataset.slot, 10) || 1;
@@ -10720,8 +14206,17 @@ function renderCheckinPanelList(timeStr) {
             const bid = cb.dataset.bookingId;
             const date = document.getElementById('dateInput')?.value;
             if (!date || !bid) return;
+            momDiscardStaleDayLoads();
             const row = cb.closest('.checkin-checkout-row');
+            if (row && !row.classList.contains('checkin-row-late') && !row.classList.contains('checkin-row-early')) {
+                row.classList.add('checkin-row-ontime');
+            }
             const evRow = items.find(e => e.booking_id === bid);
+            if (evRow) evRow.arrived_at_1 = new Date().toISOString();
+            const lateK = row && row.querySelector('.checkin-late-start-k');
+            const lateWrap = row && row.querySelector('.checkin-late-start-wrap');
+            if (lateK) lateK.textContent = uiT('checkin.lateStarted', 'Started');
+            if (lateWrap) lateWrap.title = uiT('checkin.lateStartTitle', 'Time they actually started');
             const order = listEl._momCheckinAssignOrder;
             const { therapists: tAs, dup: dAs, noteIdx: nAs, crItems: cAs } = getMomCustomerRequestMatchContext();
             try {
@@ -10736,11 +14231,11 @@ function renderCheckinPanelList(timeStr) {
                         const slot = parseInt(sel.dataset.slot, 10) || 1;
                         const initial = sel.dataset.initialTherapistDisplay || '';
                         const prompt = therapistChangeConfirmPrompt(initial, pick, evRow, tAs, dAs, nAs, cAs, slot);
-                        if (prompt && !confirm(prompt)) break;
+                        if (prompt && !(await momDeskConfirm(prompt))) break;
                         const tr = await fetch('/api/therapist', {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ booking_id: bid, date, therapist: pick, locked: true, slot }),
+                            body: JSON.stringify({ booking_id: bid, date, therapist: pick, locked: true, desk_picked: false, slot }),
                         });
                         if (!tr.ok) break;
                         sel.value = pick;
@@ -10763,16 +14258,30 @@ function renderCheckinPanelList(timeStr) {
             const ev = (currentData && currentData.events || []).find(e => e.booking_id === bid);
             const initial = sel.dataset.initialTherapistDisplay || '';
             const newVal = sel.value;
+            sel.dataset.deskPicked = '1';
             syncCheckinTherapistSelectRequestedClass(sel, ev);
             const { therapists: tcf, dup: dcf, noteIdx: nicf, crItems: crcf } = getMomCustomerRequestMatchContext();
             const prompt = therapistChangeConfirmPrompt(initial, newVal, ev, tcf, dcf, nicf, crcf, slot);
-            if (prompt && !confirm(prompt)) {
+            if (prompt && !(await momDeskConfirm(prompt))) {
                 sel.value = initial;
+                delete sel.dataset.deskPicked;
                 syncCheckinTherapistSelectRequestedClass(sel, ev);
                 return;
             }
+            momDiscardStaleDayLoads();
+            if (ev) {
+                if (slot === 2) {
+                    ev.therapist_2 = newVal;
+                    ev.therapist_locked_2 = true;
+                    ev.therapist_desk_picked_2 = true;
+                } else {
+                    ev.therapist = newVal;
+                    ev.therapist_locked = true;
+                    ev.therapist_desk_picked = true;
+                }
+            }
             try {
-                const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, slot }) });
+                const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, desk_picked: true, slot }) });
                 if (res.ok) {
                     sel.dataset.initialTherapistDisplay = newVal;
                     loadDay({ soft: true });
@@ -10931,8 +14440,16 @@ function momBindCheckoutCoreControls(container) {
             const val = parseFloat(input.value);
             if (Number.isNaN(val) || val < 0) return;
             const row = input.closest('.checkin-checkout-row, .phone-checkout-card');
+            if (row && row.dataset.tipSplitPending === '1') return;
             const isSplit = row && row.classList.contains('checkout-row-split');
             const body = { booking_id: bid, date, tip_amount: val };
+            const faceInput = row && row.querySelector('.checkout-tip-facial-input');
+            if (faceInput) {
+                const raw = faceInput.value.trim();
+                const faceVal = raw === '' ? null : parseFloat(raw);
+                if (faceVal != null && (Number.isNaN(faceVal) || faceVal < 0)) return;
+                body.tip_amount_2 = faceVal;
+            }
             if (isSplit) {
                 const minInput = row.querySelector('.checkout-split-min-input');
                 const minFirst = minInput && !isNaN(parseInt(minInput.value, 10)) ? parseInt(minInput.value, 10) : undefined;
@@ -10955,6 +14472,83 @@ function momBindCheckoutCoreControls(container) {
                     const tipLineIn = input.closest('.phone-checkout-tip-line');
                     if (tipLineIn) momSyncPhoneCheckoutTipEnteredClass(tipLineIn);
                     updateCheckinCheckoutPanels();
+                }
+            } catch (e) { console.error(e); }
+        });
+    });
+    container.querySelectorAll('.checkout-tip-facial-input').forEach((input) => {
+        const bid = input.dataset.bookingId;
+        input.addEventListener('change', async () => {
+            const date = document.getElementById('dateInput')?.value;
+            if (!date || !bid) return;
+            const raw = input.value.trim();
+            const faceVal = raw === '' ? null : parseFloat(raw);
+            if (faceVal != null && (Number.isNaN(faceVal) || faceVal < 0)) return;
+            const row = input.closest('.checkin-checkout-row, .phone-checkout-card');
+            const main = row && row.querySelector('.checkout-tip-input');
+            const mainRaw = main && main.value.trim() !== '' ? parseFloat(main.value) : 0;
+            if (Number.isNaN(mainRaw) || mainRaw < 0) return;
+            try {
+                const res = await fetch('/api/tip', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ booking_id: bid, date, tip_amount: mainRaw, tip_amount_2: faceVal }),
+                });
+                if (res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    applyTipApiResponseToEvent(bid, data, { tip_amount: mainRaw, tip_amount_2: faceVal });
+                    setCheckoutDone(date, bid, true);
+                    updateCheckinCheckoutPanels();
+                }
+            } catch (e) { console.error(e); }
+        });
+    });
+    container.querySelectorAll('.checkout-tip-split-btn').forEach((btn) => {
+        btn.addEventListener('mousedown', () => {
+            const row = btn.closest('.checkin-checkout-row, .phone-checkout-card');
+            if (row) row.dataset.tipSplitPending = '1';
+        });
+        btn.addEventListener('click', async () => {
+            const bid = btn.dataset.bookingId;
+            const date = document.getElementById('dateInput')?.value;
+            const ev = (currentData && currentData.events || []).find((e) => e.booking_id === bid);
+            if (!date || !bid || !ev) return;
+            const row = btn.closest('.checkin-checkout-row, .phone-checkout-card');
+            const main = row && row.querySelector('.checkout-tip-input');
+            const face = row && row.querySelector('.checkout-tip-facial-input');
+            const mainEmpty = !main || main.value.trim() === '';
+            const faceEmpty = !face || face.value.trim() === '';
+            const a = mainEmpty ? 0 : parseFloat(main.value);
+            const b = faceEmpty ? 0 : parseFloat(face.value);
+            if (Number.isNaN(a) || Number.isNaN(b) || a < 0 || b < 0) {
+                if (row) delete row.dataset.tipSplitPending;
+                return;
+            }
+            const total = faceEmpty ? a : (mainEmpty ? b : (a + b));
+            if (!(total > 0)) {
+                if (row) delete row.dataset.tipSplitPending;
+                return;
+            }
+            const parts = apportionTipDollars(total, ev);
+            if (main) main.value = formatTipInputValue(parts.masseuse);
+            if (face) face.value = formatTipInputValue(parts.facial);
+            applyTipApiResponseToEvent(bid, { tip_amount: parts.masseuse, tip_amount_2: parts.facial }, {});
+            setCheckoutDone(date, bid, true);
+            if (row) {
+                row.classList.add('checkout-row-done');
+                const doneCb = row.querySelector('.checkout-done-cb');
+                if (doneCb) doneCb.checked = true;
+                delete row.dataset.tipSplitPending;
+            }
+            try {
+                const res = await fetch('/api/tip', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ booking_id: bid, date, tip_amount: parts.masseuse, tip_amount_2: parts.facial }),
+                });
+                if (res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    applyTipApiResponseToEvent(bid, data, { tip_amount: parts.masseuse, tip_amount_2: parts.facial });
                 }
             } catch (e) { console.error(e); }
         });
@@ -10982,6 +14576,7 @@ function momBindCheckoutCoreControls(container) {
         });
     });
     momBindPhoneCheckoutTipEnteredVisuals(container);
+    bindFacialDeskSelects(container);
 }
 
 function renderCheckoutPanelList(timeStr) {
@@ -11004,9 +14599,13 @@ function renderCheckoutPanelList(timeStr) {
         if (!display || isSlotTherapistUnset(display)) return '';
         if (String(ev.type || '').toLowerCase() === 'couple' && slot === 2) {
             const sec = coupleSlot2CustomerRequestedCanonical(ev, therapists, dupCk, crItemsCk, massageAvailOrderedCk);
-            return (sec && therapistNamesMatchForCalendar(display, sec, dupCk)) ? ' checkout-therapist-select--requested' : '';
+            if (sec && therapistNamesMatchForCalendar(display, sec, dupCk)) return ' checkout-therapist-select--requested';
+            return therapistSlotIsDeskPicked(ev, slot) ? ' checkout-therapist-select--picked' : '';
         }
-        return checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dupCk, noteIdxCk, crItemsCk) ? ' checkout-therapist-select--requested' : '';
+        if (checkinTherapistMatchesCustomerRequestHighlight(display, ev, therapists, dupCk, noteIdxCk, crItemsCk)) {
+            return ' checkout-therapist-select--requested';
+        }
+        return therapistSlotIsDeskPicked(ev, slot) ? ' checkout-therapist-select--picked' : '';
     }
     function syncCheckoutTherapistSelectRequestedClass(sel, ev) {
         if (!sel || !ev) return;
@@ -11024,9 +14623,8 @@ function renderCheckoutPanelList(timeStr) {
                 isReq = checkinTherapistMatchesCustomerRequestHighlight(v, ev, t0, d0, n0, c0);
             }
         }
-        sel.classList.toggle('checkout-therapist-select--requested', isReq);
-        if (isReq) sel.setAttribute('title', uiT('staff.availTurnTipRequestedAria', 'Customer requested this therapist'));
-        else sel.removeAttribute('title');
+        const picked = !isReq && (therapistSlotIsDeskPicked(ev, slot) || sel.dataset.deskPicked === '1');
+        applyTherapistSelectFace(sel, 'checkout', isReq, picked);
     }
     const isCouple = (ev) => (ev.type || '').toLowerCase() === 'couple';
     const svcPaidLbl = escapeHtml(uiT('checkout.servicesPaidLabel', 'Services paid'));
@@ -11036,7 +14634,8 @@ function renderCheckoutPanelList(timeStr) {
             'Check when service charges are already collected (card/cash/Square) so you can ask about tip only.'
         )
     );
-    listEl.innerHTML = items.map(ev => {
+    const displayItems = sortCheckoutPanelLateLast(items);
+    listEl.innerHTML = displayItems.map(ev => {
         const name = formatCustomerFirstLastInitial(ev.customer);
         const rawSvc = (ev.display_service && ev.display_service.trim()) ? ev.display_service.trim() : (ev.service || '—');
         let service = calendarStripPainReliefOilFromServiceLine(uiCatalogLine(rawSvc)).trim();
@@ -11048,8 +14647,8 @@ function renderCheckoutPanelList(timeStr) {
             const mainRm = resolveMainRoomForAddonBooking(ev, events);
             const billTitle = escapeHtml(uiT('checkout.addonBillTitle', 'Add-on billed with main appointment — use main row for tip/checkout.'));
             const roomHtml = mainRm
-                ? `${escapeHtml(formatRoomForPanel(mainRm))} <span class="checkin-addon-main-room-hint">${escapeHtml(uiT('checkin.addonMainRoomHint', '(main massage)'))}</span>`
-                : escapeHtml(formatRoomForPanel(ev.room));
+                ? `${circledRoomMarkHtml(mainRm)} <span class="checkin-addon-main-room-hint">${escapeHtml(uiT('checkin.addonMainRoomHint', '(main massage)'))}</span>`
+                : circledRoomMarkHtml(ev.room);
             return `<div class="checkin-checkout-row checkin-checkout-row--addon-bill checkout-checkout-row--addon-bill" data-booking-id="${escapeHtml(ev.booking_id)}" data-customer-id="${escapeHtml(ev.customer_id || '')}" data-duration-min="${durationMin || 60}">
             <div class="checkin-checkout-row-info">
                 <span class="checkin-checkout-row-name-wrap">
@@ -11066,15 +14665,12 @@ function renderCheckoutPanelList(timeStr) {
         }
         const couple = isCouple(ev);
         const splitTime = !couple && ev.split_minutes_first != null;
-        const tipVal = (ev.tip_amount != null && ev.tip_amount_2 != null)
-            ? (Number(ev.tip_amount) + Number(ev.tip_amount_2))
-            : (ev.tip_amount != null ? Number(ev.tip_amount) : '');
         const curCk1 = effectiveCheckinTherapistDisplay(ev, 1, therapists, crItemsCk, dupCk, slotDisplayMapCk, items, massageAvailOrderedCk);
         const curCk2 = effectiveCheckinTherapistDisplay(ev, 2, therapists, crItemsCk, dupCk, slotDisplayMapCk, items, massageAvailOrderedCk);
         const opts1 = therapistOptionsFor(therapists, curCk1, massageAvailOrderedCk);
         const opts2 = therapistOptionsFor(therapists, curCk2, massageAvailOrderedCk);
         const checkoutDone = isCheckoutDone(dateStr, ev.booking_id);
-        const servicesPaidChecked = isCheckoutServicesPaid(dateStr, ev.booking_id);
+        const servicesPaidChecked = isCheckoutServicesPaid(dateStr, ev.booking_id, ev);
         const minFirst = ev.split_minutes_first != null ? Number(ev.split_minutes_first) : (durationMin ? Math.floor(durationMin / 2) : 30);
         let srmBlock;
         let tipRowSrm1Html = '';
@@ -11084,6 +14680,7 @@ function renderCheckoutPanelList(timeStr) {
         const min1st = escapeHtml(uiT('checkout.minFirst', 'Min (1st)'));
         const minPh = escapeHtml(uiT('checkout.minPlaceholder', 'min'));
         const clrSplit = escapeHtml(uiT('checkout.clearSplit', 'Clear split'));
+        const facialTip = !couple && checkoutFacialTipState(ev).different;
         if (couple) {
             tipRowSrm1Html = `<div class="checkout-srm1-inline"><div class="checkin-checkout-row-srm checkout-srm-narrow"><label>${srm1}</label><select class="checkout-therapist-select${checkoutTherapistSelectRequestedClass(ev, 1)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="1">${opts1}</select></div></div>`;
             srmBlock = `<div class="checkin-checkout-row-srms checkout-checkout-srm2-only"><div class="checkin-checkout-row-srm checkout-srm-narrow"><label>${srm2}</label><select class="checkout-therapist-select${checkoutTherapistSelectRequestedClass(ev, 2)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="2">${opts2}</select></div></div>`;
@@ -11096,31 +14693,31 @@ function renderCheckoutPanelList(timeStr) {
                     <button type="button" class="checkout-clear-split-btn" data-booking-id="${escapeHtml(ev.booking_id)}" title="${clrTitle}">${clrSplit}</button>
                 </div>
             </div>`;
+        } else if (facialTip) {
+            srmBlock = '';
         } else {
-            srmBlock = `<div class="checkin-checkout-row-srm-wrap"><div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkout-therapist-select${checkoutTherapistSelectRequestedClass(ev, 1)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="1">${opts1}</select></div></div>`;
+            srmBlock = `<div class="checkin-checkout-row-srm-wrap"><div class="checkin-checkout-row-srm"><label>${srm}</label><select class="checkout-therapist-select${checkoutTherapistSelectRequestedClass(ev, 1)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="1">${opts1}</select></div>${facialDeskSelectHtml(ev)}</div>`;
         }
         const outTitle = escapeHtml(uiT('checkout.outTitle', 'Checked out'));
         const outLbl = escapeHtml(uiT('checkout.out', 'Out'));
         const tipPh = escapeHtml(uiT('checkout.tipPlaceholder', 'Tip'));
         const cashLbl = escapeHtml(uiT('checkout.cash', 'cash'));
-        const tipCash = ev.tip_cash === true;
         const svcLowerCheck = (ev.service || '').toLowerCase();
         const isLuxLuxuryCheckout = svcLowerCheck.includes('luxury') && (durationMin || 0) >= 100;
         const sepFsCk = luxurySeparateMiniFacialChecked(ev);
         const fsN = (ev.luxury_mini_facial_therapist || '').trim();
         const srm1Name = (ev.therapist || '').trim();
-        const showLuxHint = !couple && isLuxLuxuryCheckout && sepFsCk && fsN && srm1Name && fsN !== srm1Name;
+        const showLuxHint = !couple && isLuxLuxuryCheckout && sepFsCk && fsN && srm1Name && fsN !== srm1Name && !checkoutFacialTipState(ev).different;
         const luxHintHtml = showLuxHint ? `<div class="checkout-luxury-tip-hint">${escapeHtml(uiT('checkout.luxuryTipHint', 'Tip defaults to 90% masseuse / 30% mini facial (FS) unless you set split amounts in the appointment detail.'))}</div>` : '';
         const stackedLayout = couple || splitTime;
-        const tipLineInner = `<div class="checkout-tip-line">
-                    <label class="checkout-tip-dollar" aria-hidden="true">$</label>
-                    <input type="number" min="0" step="0.01" class="checkout-tip-input" data-booking-id="${escapeHtml(ev.booking_id)}" value="${tipVal}" placeholder="${tipPh}" />
-                    <label class="checkout-tip-cash-label"><input type="checkbox" class="checkout-tip-cash-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${tipCash ? 'checked' : ''} /> ${cashLbl}</label>
-                </div>`;
-        const tipBlockInner = stackedLayout
+        const masseuseOnTip = facialTip
+            ? `<div class="checkin-checkout-row-srm checkout-tip-masseuse"><label>${srm}</label><select class="checkout-therapist-select${checkoutTherapistSelectRequestedClass(ev, 1)}" data-booking-id="${escapeHtml(ev.booking_id)}" data-slot="1">${opts1}</select></div>`
+            : '';
+        const tipLineInner = checkoutTipLinesHtml(ev, tipPh, cashLbl, false, facialTip ? { masseuseHtml: masseuseOnTip, facialHtml: facialDeskSelectHtml(ev) } : null);
+        const tipBlockInner = (couple || splitTime)
             ? `<div class="checkout-tip-srm1-row">${tipLineInner}${tipRowSrm1Html}</div>${luxHintHtml}`
-            : `${tipLineInner}${luxHintHtml}`;
-        return `<div class="checkin-checkout-row${checkoutDone ? ' checkout-row-done' : ''}${servicesPaidChecked ? ' checkout-row-services-paid' : ''}${splitTime ? ' checkout-row-split' : ''}${stackedLayout ? ' checkout-row-stacked' : ''}" data-booking-id="${escapeHtml(ev.booking_id)}" data-duration-min="${durationMin || 60}">
+            : `${facialTip ? `<div class="checkout-tip-facial-stack">${tipLineInner}</div>` : tipLineInner}${luxHintHtml}`;
+        return `<div class="checkin-checkout-row${checkoutDone ? ' checkout-row-done' : ''}${servicesPaidChecked ? ' checkout-row-services-paid' : ''}${splitTime ? ' checkout-row-split' : ''}${stackedLayout ? ' checkout-row-stacked' : ''}${facialTip ? ' checkout-row-facial' : ''}" data-booking-id="${escapeHtml(ev.booking_id)}" data-duration-min="${durationMin || 60}">
             <div class="checkin-checkout-row-done">
                 <label class="checkin-checkout-done-label" title="${outTitle}"><input type="checkbox" class="checkout-done-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${checkoutDone ? 'checked' : ''} /> ${outLbl}</label>
             </div>
@@ -11130,15 +14727,21 @@ function renderCheckoutPanelList(timeStr) {
                     <span class="checkin-checkout-row-name">${escapeHtml(name)}</span>
                     ${deskNoteQuickButtonHtml(ev, 'checkout')}
                 </span>
-                <span class="checkin-checkout-row-room">${escapeHtml(formatRoomForPanel(ev.room))}</span>
+                <span class="checkin-checkout-row-room">${circledRoomMarkHtml(ev.room)}</span>
                 <span class="checkin-checkout-row-service">${escapeHtml(service)}</span>
                 <span class="checkin-checkout-row-length">${duration}</span>
+                ${lateSavedSummaryHtml(ev)}
+                ${earlySavedSummaryHtml(ev)}
             </div>
             <div class="checkout-services-paid-wrap">
                 <label class="checkout-services-paid-label" title="${svcPaidTitle}">
                     <input type="checkbox" class="checkout-services-paid-cb" data-booking-id="${escapeHtml(ev.booking_id)}" ${servicesPaidChecked ? 'checked' : ''} />
-                    <span class="checkout-services-paid-text">${svcPaidLbl}</span>
+                    <span class="checkout-services-paid-text-col">
+                        <span class="checkout-services-paid-text">${svcPaidLbl}</span>
+                        ${checkoutServicesPaidAmountHtml(ev)}
+                    </span>
                 </label>
+                ${checkoutGoogleReviewStarsHtml(ev)}
             </div>
             <div class="checkin-checkout-row-tip">
                 ${tipBlockInner}
@@ -11214,6 +14817,7 @@ function renderCheckoutPanelList(timeStr) {
             const ev = (currentData && currentData.events || []).find(e => e.booking_id === bid);
             const initial = sel.dataset.initialTherapistDisplay || '';
             const newVal = sel.value;
+            sel.dataset.deskPicked = '1';
             syncCheckoutTherapistSelectRequestedClass(sel, ev);
             const row = sel.closest('.checkin-checkout-row');
             const isSplitRow = row && row.classList.contains('checkout-row-split');
@@ -11229,13 +14833,26 @@ function renderCheckoutPanelList(timeStr) {
             }
             const { therapists: tcf, dup: dcf, noteIdx: nicf, crItems: crcf } = getMomCustomerRequestMatchContext();
             const prompt = therapistChangeConfirmPrompt(initial, newVal, ev, tcf, dcf, nicf, crcf, slot);
-            if (prompt && !confirm(prompt)) {
+            if (prompt && !(await momDeskConfirm(prompt))) {
                 sel.value = initial;
+                delete sel.dataset.deskPicked;
                 syncCheckoutTherapistSelectRequestedClass(sel, ev);
                 return;
             }
+            momDiscardStaleDayLoads();
+            if (ev) {
+                if (slot === 2) {
+                    ev.therapist_2 = newVal;
+                    ev.therapist_locked_2 = true;
+                    ev.therapist_desk_picked_2 = true;
+                } else {
+                    ev.therapist = newVal;
+                    ev.therapist_locked = true;
+                    ev.therapist_desk_picked = true;
+                }
+            }
             try {
-                const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, slot }) });
+                const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: bid, date, therapist: newVal, locked: true, desk_picked: true, slot }) });
                 if (res.ok) loadDay({ soft: true });
                 else syncCheckoutTherapistSelectRequestedClass(sel, ev);
             } catch (e) {
@@ -11366,9 +14983,14 @@ function openCheckinCheckoutPanels() {
     let nextCheckin;
     let nextCheckout;
     if (dateStr && dateStr === today) {
-        const slot = getLocalNowCheckinCheckoutSlotValue();
-        nextCheckin = slot;
-        nextCheckout = slot;
+        if (isCheckinCheckoutTimeSyncOn()) {
+            const slot = getLocalNowCheckinCheckoutSlotValue();
+            nextCheckin = slot;
+            nextCheckout = slot;
+        } else {
+            nextCheckin = followingCheckinCheckoutSlotValue('checkin');
+            nextCheckout = followingCheckinCheckoutSlotValue('checkout');
+        }
     } else {
         ({ nextCheckin, nextCheckout } = getNextCheckinCheckoutTimes());
     }
@@ -11457,14 +15079,40 @@ function initCheckinCheckoutPanels() {
         const selectId = panelMode === 'checkin' ? 'checkinTimeSelect' : 'checkoutTimeSelect';
         const sel = document.getElementById(selectId);
         if (!sel) return;
+        momCheckinCheckoutManualStepAt = Date.now();
         const dateStr = document.getElementById('dateInput')?.value;
-        const options = getCheckinCheckoutTimeOptions(panelMode, dateStr);
-        const current = sel.value;
-        const idx = options.findIndex(o => o.value === current);
-        if (idx < 0) return;
-        const nextIdx = idx + delta;
-        if (nextIdx < 0 || nextIdx >= options.length) return;
-        const next = options[nextIdx].value;
+        const options = checkinCheckoutStepOptions(panelMode, dateStr);
+        if (!options.length) return;
+        const raw = sel.value;
+        let idx = options.findIndex(o => o.value === raw);
+        if (idx < 0 && panelMode === 'checkout') {
+            idx = options.findIndex(o => o.value === snapCheckoutClockToSlotValue(raw));
+        }
+        let next = null;
+        if (idx >= 0) {
+            const nextIdx = idx + delta;
+            if (nextIdx < 0 || nextIdx >= options.length) return;
+            next = options[nextIdx].value;
+        } else {
+            const curMin = minutesFromClockValue(panelMode === 'checkout' ? snapCheckoutClockToSlotValue(raw) : raw);
+            if (curMin == null) return;
+            if (delta > 0) {
+                const found = options.find((o) => {
+                    const m = minutesFromClockValue(o.value);
+                    return m != null && m > curMin;
+                });
+                if (!found) return;
+                next = found.value;
+            } else {
+                let found = null;
+                for (const o of options) {
+                    const m = minutesFromClockValue(o.value);
+                    if (m != null && m < curMin) found = o;
+                }
+                if (!found) return;
+                next = found.value;
+            }
+        }
         if (isCheckinCheckoutTimeSyncOn()) {
             applyCheckinCheckoutSyncedTime(next);
             return;
@@ -11488,6 +15136,7 @@ function initCheckinCheckoutPanels() {
         const sel = document.getElementById(id);
         if (!sel) return;
         sel.addEventListener('change', () => {
+            momCheckinCheckoutManualStepAt = Date.now();
             const timeStr = sel.value;
             if (isCheckinCheckoutTimeSyncOn()) {
                 applyCheckinCheckoutSyncedTime(timeStr);
@@ -11605,10 +15254,47 @@ async function rosterAction(kind, name, row) {
     }
 }
 
+/** Horizontal scan line + row highlight so far-right rooms (Rm 6) line up with time labels. */
+function bindCalendarTimeScanGuides(grid) {
+    if (!grid || grid.dataset.timeScanBound === '1') return;
+    grid.dataset.timeScanBound = '1';
+    const onMove = (e) => {
+        const line = grid.querySelector('.calendar-time-scan-line');
+        if (!line) return;
+        const gr = grid.getBoundingClientRect();
+        const y = e.clientY - gr.top;
+        if (y < 0 || y > gr.height) {
+            line.hidden = true;
+            return;
+        }
+        line.hidden = false;
+        line.style.top = `${Math.round(y)}px`;
+        const cell = e.target.closest('[data-slot-index], [data-time-slot]');
+        const idx = cell && grid.contains(cell) ? (cell.dataset.slotIndex || cell.dataset.timeSlot) : '';
+        if (grid.dataset.hoverSlot === String(idx || '')) return;
+        grid.dataset.hoverSlot = String(idx || '');
+        grid.querySelectorAll('.calendar-row-hover').forEach((el) => el.classList.remove('calendar-row-hover'));
+        if (idx !== '' && idx != null) {
+            grid.querySelectorAll('[data-slot-index="' + idx + '"], [data-time-slot="' + idx + '"]').forEach((el) => {
+                el.classList.add('calendar-row-hover');
+            });
+        }
+    };
+    const onLeave = () => {
+        const line = grid.querySelector('.calendar-time-scan-line');
+        if (line) line.hidden = true;
+        grid.dataset.hoverSlot = '';
+        grid.querySelectorAll('.calendar-row-hover').forEach((el) => el.classList.remove('calendar-row-hover'));
+    };
+    grid.addEventListener('pointermove', onMove);
+    grid.addEventListener('pointerleave', onLeave);
+}
+
 function renderCalendar(data) {
     const byRoom = calendarViewMode === 'room';
     const grid = document.getElementById('calendarGrid');
     if (!grid) return;
+    dismissAppointmentNotesTooltips();
     try {
         const ds = (data && data.date) || document.getElementById('dateInput')?.value;
         if (ds && /^\d{4}-\d{2}-\d{2}$/.test(String(ds))) {
@@ -11620,8 +15306,6 @@ function renderCalendar(data) {
             applyFacialSpecialistsSelectForCurrentDate();
         }
     } catch (e) { /* ignore */ }
-    grid.innerHTML = '';
-
     let roomsSidebarCollapsed = false;
     let capacitySidebarCollapsed = false;
     let showQuarterSlots = false;
@@ -11633,6 +15317,9 @@ function renderCalendar(data) {
     const slotStepMinutes = showQuarterSlots ? TIME_SLOT_MINUTES : 30;
 
     let columns = byRoom ? CALENDAR_ROOM_LIST : (data.therapists || []);
+    if (byRoom && CALENDAR_02C_CENTER_PREVIEW) columns = columns.filter((r) => r !== '02D');
+    const showUnassignedColumn = !byRoom || roomViewHasUnassignedColumn(data && data.events);
+    if (byRoom && !showUnassignedColumn) columns = columns.filter((r) => r !== 'UNASSIGNED');
     let mainColumns = columns;
     let rightColumns = [];
     let rightSectionCollapsed = false;
@@ -11653,6 +15340,7 @@ function renderCalendar(data) {
         if (!byRoom) console.warn('[renderCalendar] No therapists found');
         return;
     }
+    grid.innerHTML = '';
 
     const totalMasseuseCols = mainColumns.length + (rightColumns.length > 0 ? 1 + (rightSectionCollapsed ? 0 : rightColumns.length) : 0);
     grid.style.setProperty('--num-therapists', byRoom ? columns.length : totalMasseuseCols);
@@ -11668,15 +15356,20 @@ function renderCalendar(data) {
     grid.style.setProperty('--calendar-time-sticky-left', (staffColW + roomsColW + capColW) + 'px');
     grid.classList.toggle('calendar-rooms-col-collapsed', roomsSidebarCollapsed);
     grid.classList.toggle('calendar-capacity-col-collapsed', capacitySidebarCollapsed);
+    grid.classList.toggle('calendar-no-unassigned-col', byRoom && !showUnassignedColumn);
     grid.dataset.calendarSlotStep = String(slotStepMinutes);
     if (byRoom) {
         grid.classList.remove('calendar-by-masseuse', 'calendar-has-right-section');
         grid.classList.add('calendar-by-room');
-        grid.style.setProperty('--room-superheader-row-height', '32px');
+        grid.style.setProperty('--room-superheader-row-height', '44px');
+        grid.style.setProperty('--num-room-cols', String(columns.filter((r) => r !== 'UNASSIGNED').length));
+        if (showUnassignedColumn) grid.style.removeProperty('--calendar-unassigned-col-width');
+        else grid.style.setProperty('--calendar-unassigned-col-width', '0px');
     } else {
         grid.classList.add('calendar-by-masseuse');
         grid.classList.remove('calendar-by-room');
         grid.style.removeProperty('--room-superheader-row-height');
+        grid.style.removeProperty('--calendar-unassigned-col-width');
     }
     const therapistsForWho = data.therapists || [];
 
@@ -11685,6 +15378,7 @@ function renderCalendar(data) {
         (e) => e.room !== 'ADDON'
     );
     const timeSlots = generateTimeSlots(selectedDate, slotStepMinutes);
+    const nightStartMs = calendarNightStartsAtMs(selectedDate, eventsForCalendar);
     const ALL_PHYSICAL_ROOMS = ['0', '1', '2', '3', '4', '5', '6'];
 
     function getAvailableRoomsSet(slotStartMs, slotEndMs) {
@@ -11848,8 +15542,15 @@ function renderCalendar(data) {
     grid.appendChild(whoHeader);
     */
 
+    const timeHeaderRight = document.createElement('div');
+    timeHeaderRight.className = 'time-header time-header--right';
+    timeHeaderRight.style.gridRow = calendarHeaderRow;
+    timeHeaderRight.textContent = uiT('calendar.time', 'Time');
+    timeHeaderRight.setAttribute('aria-hidden', 'true');
+
     if (byRoom) {
         columns.forEach(room => {
+            if (room === 'UNASSIGNED') grid.appendChild(timeHeaderRight);
             const header = document.createElement('div');
             header.className = 'room-header ' + roomKeyToColumnClass(room) + (room === 'UNASSIGNED' ? ' room-header-unassigned' : '');
             header.style.gridRow = calendarHeaderRow;
@@ -11869,6 +15570,7 @@ function renderCalendar(data) {
         mainColumns.forEach(therapist => {
         const header = document.createElement('div');
         header.className = 'therapist-header';
+            header.style.gridRow = calendarHeaderRow;
             const color = getMasseuseColor(therapist, data.therapists);
             header.style.borderLeftWidth = '4px';
             header.style.borderLeftStyle = 'solid';
@@ -11912,6 +15614,7 @@ function renderCalendar(data) {
             }
         }
     }
+    if (!timeHeaderRight.parentNode) grid.appendChild(timeHeaderRight);
 
     // Group appointments by column key (therapist name or room)
     const appointmentsByColumn = {};
@@ -11954,7 +15657,9 @@ function renderCalendar(data) {
             ? timeSlot.getMinutes() === 30
             : timeSlot.getMinutes() === 45; /* bold line before the hour */
         const isLastSlot = slotIndex === timeSlots.length - 1;
-        const officialHrs = calendarOfficialHoursBoundaryClass(timeSlot);
+        const officialHrs = calendarOfficialHoursBoundaryClass(timeSlot)
+            + (Number.isFinite(nightStartMs) && slotStart >= nightStartMs ? ' calendar-night' : '')
+            + (Number.isFinite(nightStartMs) && slotStart >= nightStartMs && (slotIndex === 0 || timeSlots[slotIndex - 1].getTime() < nightStartMs) ? ' calendar-night-start' : '');
         const curSet = availSets[slotIndex];
         const plannedStaff = getPlannedMassageStaffTodayCount();
         const busyStaff = peakMassageStaffSlotsInWindow(eventsForCalendar, slotStart, slotEnd);
@@ -12012,11 +15717,27 @@ function renderCalendar(data) {
                 ? ' time-slot--no-appt-beds-available'
                 : ' time-slot--no-appt-no-beds-free';
         }
+        const noRoomAvail = !curSet || curSet.size === 0;
+        if (noRoomAvail) timeSlotClasses += ' time-slot--no-room';
         if (noMassageStaffAvail) timeSlotClasses += ' time-slot--no-staff-avail';
         timeLabel.className = timeSlotClasses;
         timeLabel.dataset.slotIndex = String(slotIndex);
+        timeLabel.dataset.startMin = String(timeSlot.getHours() * 60 + timeSlot.getMinutes());
         const showLabel = slotStepMinutes === 30 || minutes === 0 || minutes === 30;
-        timeLabel.textContent = showLabel ? formatTime(timeSlot) : '';
+        const timeNoteParts = [];
+        const timeNoteTitles = [];
+        if (noRoomAvail) {
+            timeNoteParts.push('<span class="time-slot-note time-slot-note--room">' + escapeHtml(uiT('calendar.timeNoRoom', 'no room')) + '</span>');
+            timeNoteTitles.push(uiT('calendar.timeNoRoomTitle', 'No room available'));
+        }
+        if (noMassageStaffAvail) {
+            timeNoteParts.push('<span class="time-slot-note time-slot-note--staff">' + escapeHtml(uiT('calendar.timeNoMasseuse', 'no masseuse')) + '</span>');
+            timeNoteTitles.push(uiT('calendar.timeNoMasseuseTitle', 'No masseuse available'));
+        }
+        const timeFace = (showLabel ? '<span class="time-slot-label">' + formatCalendarTimeColumnHtml(timeSlot) + '</span>' : '') + timeNoteParts.join('');
+        timeLabel.innerHTML = timeFace;
+        if (timeNoteTitles.length) timeLabel.title = timeNoteTitles.join(' · ');
+        else timeLabel.removeAttribute('title');
         grid.appendChild(timeLabel);
 
         // In room view: which physical rooms 0 and 2 are in use this slot (by appt in 0, 2, or 02D)
@@ -12029,14 +15750,31 @@ function renderCalendar(data) {
         }
 
         const colsToRender = byRoom ? columns : mainColumns;
+        const timeLabelRight = document.createElement('div');
+        timeLabelRight.className = timeSlotClasses + ' time-slot--right';
+        timeLabelRight.dataset.slotIndex = String(slotIndex);
+        timeLabelRight.dataset.startMin = String(timeSlot.getHours() * 60 + timeSlot.getMinutes());
+        timeLabelRight.innerHTML = timeFace;
+        timeLabelRight.setAttribute('aria-hidden', 'true');
         colsToRender.forEach(colKey => {
+            if (byRoom && colKey === 'UNASSIGNED') grid.appendChild(timeLabelRight);
             const cell = document.createElement('div');
             cell.className = 'appointment-cell' + (isHourLine ? ' grid-hour-line' : '') + officialHrs;
             if (byRoom) {
                 cell.dataset.room = colKey;
                 cell.classList.add(roomKeyToColumnClass(colKey));
                 if (colKey === 'UNASSIGNED') cell.classList.add('unassigned-column');
-                if ((colKey === '0' || colKey === '2') && room0Or2InUse.has(colKey)) {
+                const bridge02c = (CALENDAR_02C_CENTER_PREVIEW && (colKey === '0' || colKey === '2'))
+                    ? (appointmentsByColumn['02D'] || []).filter((ap) => {
+                        const s = new Date(ap.start_at).getTime();
+                        const e = new Date(ap.end_at).getTime();
+                        return Number.isFinite(s) && Number.isFinite(e) && s < slotEnd && e > slotStart;
+                    })
+                    : [];
+                if (bridge02c.length) {
+                    cell.classList.add('room-02c-bridge-shade');
+                    if (colKey === '0') cell.classList.add('room-02c-bridge-host');
+                } else if ((colKey === '0' || colKey === '2') && room0Or2InUse.has(colKey)) {
                     cell.classList.add('room-in-use');
                 }
                 if (colKey === '02D' && room0Or2InUse.size > 0) {
@@ -12067,6 +15805,19 @@ function renderCalendar(data) {
                     }
                 }
             });
+            if (CALENDAR_02C_CENTER_PREVIEW && byRoom && colKey === '0') {
+                (appointmentsByColumn['02D'] || []).forEach((appointment) => {
+                    const eventStart = new Date(appointment.start_at).getTime();
+                    if (!(eventStart >= slotStart && eventStart < slotEnd)) return;
+                    try {
+                        const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, { left: 0, width: 100 }, byRoom, '02D', slotStepMinutes);
+                        block.classList.add('appointment-block--02c-bridge');
+                        cell.appendChild(block);
+                    } catch (err) {
+                        console.error('Error rendering 02C bridge', appointment?.booking_id, err);
+                    }
+                });
+            }
 
             if (byRoom) {
                 cell.addEventListener('dragover', (e) => {
@@ -12084,17 +15835,55 @@ function renderCalendar(data) {
                     } catch (_) { return; }
                     const targetRoom = cell.dataset.room;
                     if (!targetRoom || !payload.booking_id || !payload.date) return;
-                    const facialSlice = payload.room_view_slice === 'couple_facial' || payload.room_view_slice === '02d_facial';
+                    const facialSlice = payload.room_view_slice === 'couple_facial' || payload.room_view_slice === '02d_facial' || payload.room_view_slice === 'pkg_facial';
+                    const roomSplitRest = payload.room_view_slice === 'room_split_rest';
+                    const squareStackSecond = payload.room_view_slice === 'square_stack_b';
                     const ev = (currentData && currentData.events) ? currentData.events.find(x => x.booking_id === payload.booking_id) : null;
-                    if (!facialSlice && ev && ev.room === targetRoom) return;
+                    if (!facialSlice && !roomSplitRest && ev && ev.room === targetRoom) return;
                     if (facialSlice && ev) {
                         const fr = (ev.facial_portion_room || '').trim();
                         const effectiveFacial = fr || (ev.room === '02D' ? '2' : 'UNASSIGNED');
                         if (effectiveFacial === targetRoom) return;
                     }
+                    if (roomSplitRest && ev) {
+                        const cur = String(ev.room_split_room || '').trim();
+                        if (cur === targetRoom) return;
+                    }
+                    if (squareStackSecond && ev && String(ev.square_stack_room_2 || '') === targetRoom) return;
                     try {
-                        const res = facialSlice
-                            ? await putRoomAssignmentWithConfirm(payload.booking_id, payload.date, targetRoom, { room_view_slice: 'couple_facial' })
+                        if (squareStackSecond) {
+                            if (ev) {
+                                ev.square_stack_mode = 'two_rooms';
+                                ev.square_stack_room_2 = targetRoom;
+                                momDiscardStaleDayLoads();
+                                momPaintCalendarKeepingPlace();
+                            }
+                            const res = await fetch('/api/booking/square-stack', {
+                                method: 'PUT',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    booking_id: payload.booking_id,
+                                    date: payload.date,
+                                    mode: 'two_rooms',
+                                    room_2: targetRoom,
+                                }),
+                            });
+                            if (res.ok) loadDay({ soft: true });
+                            return;
+                        }
+                        const res = roomSplitRest
+                            ? await fetch('/api/booking/room-split', {
+                                method: 'PUT',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    booking_id: payload.booking_id,
+                                    date: payload.date,
+                                    last_minutes: ev && ev.room_split_last_minutes,
+                                    room: targetRoom,
+                                }),
+                            })
+                            : facialSlice
+                            ? await putRoomAssignmentWithConfirm(payload.booking_id, payload.date, targetRoom, { room_view_slice: payload.room_view_slice === 'pkg_facial' ? 'pkg_facial' : 'couple_facial' })
                             : await putRoomAssignmentWithConfirm(payload.booking_id, payload.date, targetRoom);
                         if (res.status === 499) return;
                         if (res.ok) {
@@ -12196,9 +15985,192 @@ function renderCalendar(data) {
                 });
             }
         }
+        if (!timeLabelRight.parentNode) grid.appendChild(timeLabelRight);
     });
+    if (byRoom) {
+        appendRoomColumnWatermarks(grid, columns, timeSlots, slotStepMinutes, appointmentsByColumn);
+        appendRoomColumnOpenTimeWatermarks(grid, columns, timeSlots, slotStepMinutes, appointmentsByColumn);
+    }
+    const scanLine = document.createElement('div');
+    scanLine.className = 'calendar-time-scan-line';
+    scanLine.hidden = true;
+    scanLine.setAttribute('aria-hidden', 'true');
+    grid.appendChild(scanLine);
+    bindCalendarTimeScanGuides(grid);
     bindMomFacialCapacityHintsIn(grid);
     momSyncPhoneCalendarListAfterRender(data);
+    requestAnimationFrame(() => {
+        const unHead = grid.querySelector('.room-header-unassigned');
+        if (unHead) grid.style.setProperty('--calendar-unassigned-col-width', Math.round(unHead.getBoundingClientRect().width) + 'px');
+        requestAnimationFrame(() => fitAllCalendarAppointmentContents());
+    });
+}
+
+/** Open room cells: room number in that column's shade, spaced down the empty stretch. */
+function appendRoomColumnWatermarks(grid, columns, timeSlots, slotStepMinutes, appointmentsByColumn) {
+    const step = slotStepMinutes > 0 ? slotStepMinutes : TIME_SLOT_MINUTES;
+    const stepMs = step * 60 * 1000;
+    const slotH = getCalendarSlotHeight();
+    const coverMs = (ap) => {
+        const start = calendarLayoutStartMs(ap);
+        const end = ap && ap._roomViewSlice
+            ? new Date(ap.end_at).getTime()
+            : calendarColumnEventWallEndMs(ap);
+        return { start, end };
+    };
+    columns.forEach((room) => {
+        if (room === 'UNASSIGNED') return;
+        const cls = roomKeyToColumnClass(room);
+        const cells = grid.querySelectorAll('.appointment-cell.' + cls);
+        const appts = appointmentsByColumn[room] || [];
+        const covers = appts.map(coverMs);
+        const n = Math.min(cells.length, timeSlots.length);
+        const free = [];
+        for (let i = 0; i < n; i++) {
+            const cell = cells[i];
+            const slotStart = timeSlots[i].getTime();
+            const slotEnd = slotStart + stepMs;
+            let busy = cell.classList.contains('room-in-use')
+                || cell.classList.contains('room-02d-unavailable')
+                || cell.classList.contains('room-02c-bridge-shade');
+            if (!busy) {
+                busy = covers.some((c) => Number.isFinite(c.start) && Number.isFinite(c.end)
+                    && c.end - slotStart > 2000 && slotEnd - c.start > 2000);
+            }
+            free.push(!busy);
+        }
+        const label = roomKeyDisplayLabel(room);
+        const STEP = 4;
+        let runStart = -1;
+        const placeRun = (end) => {
+            if (runStart < 0) return;
+            for (let w = runStart; w < end; w += STEP) {
+                const windowEnd = Math.min(end, w + STEP);
+                const windowLen = windowEnd - w;
+                const span = windowLen >= 2 ? 2 : 1;
+                const start = w + Math.floor((windowLen - span) / 2);
+                const el = document.createElement('div');
+                el.className = 'room-col-watermark ' + cls + (span === 1 ? ' room-col-watermark--short' : '');
+                el.style.height = span === 1 ? '100%' : 'calc(200% + 1px)';
+                el.style.fontSize = (span === 1
+                    ? Math.round(Math.min(22, Math.max(15, slotH * 0.62)))
+                    : Math.round(Math.min(46, Math.max(28, slotH * 1.15)))) + 'px';
+                el.textContent = label;
+                el.setAttribute('aria-hidden', 'true');
+                cells[start].appendChild(el);
+            }
+            runStart = -1;
+        };
+        for (let i = 0; i < free.length; i++) {
+            if (free[i]) {
+                if (runStart < 0) runStart = i;
+            } else placeRun(i);
+        }
+        placeRun(free.length);
+    });
+}
+
+/**
+ * Open stretches: a small time at the top (when the room becomes free) and at the bottom
+ * (when that open stretch ends), sitting against the appointment above and below.
+ */
+function appendRoomColumnOpenTimeWatermarks(grid, columns, timeSlots, slotStepMinutes, appointmentsByColumn) {
+    const step = slotStepMinutes > 0 ? slotStepMinutes : TIME_SLOT_MINUTES;
+    const stepMs = step * 60 * 1000;
+    const slotH = getCalendarSlotHeight();
+    if (!timeSlots.length || slotH < 8) return;
+    const coverMs = (ap) => {
+        const start = calendarLayoutStartMs(ap);
+        const end = ap && ap._roomViewSlice
+            ? new Date(ap.end_at).getTime()
+            : calendarColumnEventWallEndMs(ap);
+        return { start, end };
+    };
+    const markText = (ms) => {
+        const d = new Date(ms);
+        let h = d.getHours();
+        const min = d.getMinutes();
+        const mer = h >= 12 ? 'PM' : 'AM';
+        h = h % 12;
+        if (h === 0) h = 12;
+        const hm = min === 0 ? String(h) : h + ':' + String(min).padStart(2, '0');
+        return { hm, mer };
+    };
+    columns.forEach((room) => {
+        if (room === 'UNASSIGNED') return;
+        const cls = roomKeyToColumnClass(room);
+        const cells = grid.querySelectorAll('.appointment-cell.' + cls);
+        const n = Math.min(cells.length, timeSlots.length);
+        if (!n) return;
+        const gridStart = timeSlots[0].getTime();
+        const gridEnd = timeSlots[n - 1].getTime() + stepMs;
+        const intervals = [];
+        (appointmentsByColumn[room] || []).forEach((ap) => {
+            const c = coverMs(ap);
+            if (Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start) intervals.push([c.start, c.end]);
+        });
+        for (let i = 0; i < n; i++) {
+            const cell = cells[i];
+            if (cell.classList.contains('room-in-use')
+                || cell.classList.contains('room-02d-unavailable')
+                || cell.classList.contains('room-02c-bridge-shade')) {
+                intervals.push([timeSlots[i].getTime(), timeSlots[i].getTime() + stepMs]);
+            }
+        }
+        intervals.sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        intervals.forEach((iv) => {
+            if (!merged.length || iv[0] > merged[merged.length - 1][1] + 1500) merged.push([iv[0], iv[1]]);
+            else merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+        });
+        let cursor = gridStart;
+        const gaps = [];
+        merged.forEach((iv) => {
+            const a = Math.max(gridStart, iv[0]);
+            const b = Math.min(gridEnd, iv[1]);
+            if (a > cursor + 8 * 60000) gaps.push([cursor, a]);
+            if (b > cursor) cursor = b;
+        });
+        if (gridEnd > cursor + 8 * 60000) gaps.push([cursor, gridEnd]);
+
+        const place = (ms, edge) => {
+            let rel = ms - gridStart;
+            let idx = Math.floor(rel / stepMs);
+            if (edge === 'end' && rel > 0 && rel % stepMs === 0) idx -= 1;
+            if (idx < 0 || idx >= n) return;
+            const cell = cells[idx];
+            if (cell.classList.contains('room-in-use')
+                || cell.classList.contains('room-02d-unavailable')
+                || cell.classList.contains('room-02c-bridge-shade')) return;
+            const slotStart = timeSlots[idx].getTime();
+            const frac = Math.max(0, Math.min(1, (ms - slotStart) / stepMs));
+            const { hm, mer } = markText(ms);
+            const el = document.createElement('div');
+            el.className = 'room-col-time-watermark ' + cls + ' room-col-time-watermark--' + edge;
+            const hmEl = document.createElement('span');
+            hmEl.className = 'room-col-time-hm';
+            hmEl.textContent = hm;
+            const merEl = document.createElement('span');
+            merEl.className = 'room-col-time-mer';
+            merEl.textContent = mer;
+            el.appendChild(hmEl);
+            el.appendChild(merEl);
+            el.setAttribute('aria-hidden', 'true');
+            if (edge === 'start') {
+                el.style.top = 'calc(' + (frac * 100) + '% + 1px)';
+            } else {
+                const endFrac = (rel % stepMs === 0) ? 1 : frac;
+                el.style.top = (endFrac * 100) + '%';
+                el.style.transform = 'translateY(calc(-100% - 1px))';
+            }
+            cell.appendChild(el);
+        };
+        gaps.forEach(([gs, ge]) => {
+            place(gs, 'start');
+            const gapPx = ((ge - gs) / stepMs) * slotH;
+            if (gapPx >= 22) place(ge, 'end');
+        });
+    });
 }
 
 function generateTimeSlots(dateString, stepMinutes = TIME_SLOT_MINUTES) {
@@ -12259,6 +16231,20 @@ const COUPLE_DEDICATED_ROOM_IDS = ['5', '6'];
 function calendarBedsOccupied(events, rangeStartMs, rangeEndMs) {
     let n = 0;
     for (const ev of calendarEventsOverlappingRoomWindow(events, rangeStartMs, rangeEndMs)) {
+        const stackParts = squareStackParts(ev);
+        if ((ev.square_stack_mode || '').trim() === 'two_rooms' && stackParts.length >= 2) {
+            const start = new Date(ev.start_at).getTime();
+            const room2 = String(ev.square_stack_room_2 || '').trim();
+            const sliceHits = (room, minutes) => {
+                const r = String(room || '').trim();
+                if (!r || r === 'UNASSIGNED' || r === 'ADDON') return false;
+                const end = start + Number(minutes) * 60000;
+                return calendarEventsOverlapRange(start, end, rangeStartMs, rangeEndMs);
+            };
+            if (sliceHits(ev.room, stackParts[0].minutes)) n += 1;
+            if (room2 !== String(ev.room || '') && sliceHits(room2, stackParts[1].minutes)) n += 1;
+            continue;
+        }
         n += calendarEventIsCouple(ev) ? 2 : 1;
     }
     return n;
@@ -12446,11 +16432,13 @@ function getFacialSpecialistPickNamesForDate(dateStr, dupFirst) {
     for (const entry of arr) {
         if (typeof entry !== 'string') continue;
         const hit = roster.find((r) => therapistNamesMatchForCalendar(r, entry.trim(), dup));
-        if (!hit) continue;
-        const key = hit.trim().toLowerCase();
+        const extra = FACIAL_DESK_EXTRAS.find((x) => x.toLowerCase() === entry.trim().toLowerCase());
+        const kept = hit || extra;
+        if (!kept) continue;
+        const key = kept.trim().toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
-        out.push(hit);
+        out.push(kept);
     }
     return out.length ? out : null;
 }
@@ -12576,6 +16564,13 @@ function inferCoupleSecondMasseuseFromNotes(apt, therapistsList) {
 
     const hits = [];
     tokens.forEach((tok, idx) => {
+        if (tok === 'may') {
+            const prev = tokens[idx - 1];
+            const next = tokens[idx + 1];
+            const beside = (prev && findTherapistOnRosterByFirstNameToken(prev, therapistsList))
+                || (next && findTherapistOnRosterByFirstNameToken(next, therapistsList));
+            if (!beside) return;
+        }
         const full = findTherapistOnRosterByFirstNameToken(tok, therapistsList);
         if (full) hits.push({ idx, full });
     });
@@ -12719,7 +16714,7 @@ function getFacialModalTherapistOptions(apt, dateStr, therapistsList) {
                 return false;
             });
         } else {
-            pool = [];
+            pool = (therapistsList && therapistsList.length) ? therapistsList.slice() : (roster || []).slice();
         }
     }
     const s = new Date(apt.start_at).getTime();
@@ -12731,10 +16726,20 @@ function getFacialModalTherapistOptions(apt, dateStr, therapistsList) {
         );
         if (filtered.length) avail = filtered;
     }
+    const catalog = [];
+    const seenCat = new Set();
+    for (const n of [...(roster || []), ...(therapistsList || []), ...(pool || [])]) {
+        const t = String(n || '').trim();
+        if (!t) continue;
+        const k = t.toLowerCase();
+        if (seenCat.has(k)) continue;
+        seenCat.add(k);
+        catalog.push(t);
+    }
     return mergeTherapistModalOptionList(
         avail,
-        therapistsList,
-        dupList,
+        catalog,
+        buildTherapistFirstNameDuplicates(catalog),
         apt.facial_specialist,
         apt.luxury_mini_facial_therapist,
         apt.luxury_mini_facial_therapist_2,
@@ -13019,6 +17024,191 @@ function calendarCapacityCellHtml(slotStartMs, events, slotSpanMinutes = TIME_SL
     );
 }
 
+let squareBlockCache = null;
+let squareBlockForceNext = false;
+let squareBlockFetchGen = 0;
+
+function squareBlockLocalMinutes(iso) {
+    if (!iso) return null;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.getHours() * 60 + d.getMinutes();
+}
+
+function collectSquareBlockHits(data) {
+    const byMin = new Map();
+    function take(block, kind) {
+        const issues = (block && block.square_open_no_room) || [];
+        for (const row of issues) {
+            const min = squareBlockLocalMinutes(row.start_at_local || row.start_at);
+            if (min == null) continue;
+            if (!byMin.has(min)) byMin.set(min, new Set());
+            byMin.get(min).add(kind);
+        }
+    }
+    take(data && data.single, 'single');
+    take(data && data.couple, 'couple');
+    return byMin;
+}
+
+function formatSquareBlockTime(min) {
+    const d = new Date();
+    d.setHours(Math.floor(min / 60), min % 60, 0, 0);
+    return formatTime(d);
+}
+
+const SQUARE_BLOCK_HINT_DISMISSED_KEY = 'mom_square_block_hint_dismissed';
+
+function squareBlockHintDismissed(date) {
+    try {
+        return sessionStorage.getItem(SQUARE_BLOCK_HINT_DISMISSED_KEY) === date;
+    } catch (e) {
+        return false;
+    }
+}
+
+function bindSquareBlockHintDismiss(bar, date) {
+    const btn = bar && bar.querySelector('.square-block-hint-dismiss');
+    if (!btn || btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', () => {
+        const d = document.getElementById('dateInput')?.value || date || '';
+        try { sessionStorage.setItem(SQUARE_BLOCK_HINT_DISMISSED_KEY, d); } catch (e) {}
+        bar.hidden = true;
+        bar.style.display = 'none';
+    });
+}
+
+function applySquareBlockMarks() {
+    const bar = document.getElementById('squareBlockHint');
+    const msg = bar && bar.querySelector('.square-block-hint-message');
+    const date = document.getElementById('dateInput')?.value || '';
+    const cache = squareBlockCache;
+    const fresh = !!(cache && cache.date === date);
+    const byMin = fresh ? cache.byMin : null;
+    document.querySelectorAll('.time-slot').forEach((el) => {
+        const min = Number(el.dataset.startMin);
+        const kinds = byMin && byMin.get(min);
+        const hit = !!(kinds && kinds.size);
+        el.classList.toggle('time-slot--square-block', hit);
+        let sq = el.querySelector('.time-slot-note--square');
+        if (!hit) {
+            if (sq) sq.remove();
+            return;
+        }
+        const noRoom = el.classList.contains('time-slot--no-room');
+        const couple = kinds.has('couple');
+        const single = kinds.has('single');
+        const blockAll = noRoom || (couple && single);
+        const short = blockAll
+            ? uiT('calendar.timeBlockSquareAll', 'block Sq')
+            : (couple
+                ? uiT('calendar.timeBlockSquareCouple', 'No Couples')
+                : uiT('calendar.timeBlockSquareSingle', 'Sq singles'));
+        const title = blockAll
+            ? uiT('calendar.timeBlockSquareAllTitle', 'No room for a single or a couples massage. Block Square for those services. This check does not include facials.')
+            : (couple
+                ? uiT('calendar.timeBlockSquareCoupleTitle', 'Square still shows a 60-minute couples massage and there is no couple room. Block couples only. Leave singles and facials bookable.')
+                : uiT('calendar.timeBlockSquareSingleTitle', 'Square still shows a 60-minute Swedish massage and there is no single room. Block that single service only. Leave couples and facials bookable.'));
+        el.title = title;
+        if (!sq) {
+            sq = document.createElement('span');
+            sq.className = 'time-slot-note time-slot-note--square';
+            el.appendChild(sq);
+        }
+        sq.textContent = short;
+    });
+    if (!bar || !msg) return;
+    bindSquareBlockHintDismiss(bar, date);
+    if (squareBlockHintDismissed(date)) {
+        bar.hidden = true;
+        bar.style.display = 'none';
+        return;
+    }
+    if (!fresh || !byMin || byMin.size === 0) {
+        if (fresh && cache.error) {
+            bar.hidden = false;
+            bar.style.display = 'block';
+            msg.textContent = uiT('calendar.squareBlockError', 'Could not read what Square is offering. Open Square vs rooms in the menu to compare.');
+            return;
+        }
+        bar.hidden = true;
+        bar.style.display = 'none';
+        msg.textContent = '';
+        return;
+    }
+    const coupleOnly = [];
+    const singleOnly = [];
+    const blockAll = [];
+    [...byMin.keys()].sort((a, b) => a - b).forEach((min) => {
+        const kinds = byMin.get(min);
+        const label = formatSquareBlockTime(min);
+        const slot = document.querySelector('.time-slot:not(.time-slot--right)[data-start-min="' + min + '"]');
+        const noRoom = !!(slot && slot.classList.contains('time-slot--no-room'));
+        if (noRoom || (kinds.has('single') && kinds.has('couple'))) blockAll.push(label);
+        else if (kinds.has('couple')) coupleOnly.push(label);
+        else singleOnly.push(label);
+    });
+    const lines = [];
+    if (coupleOnly.length) {
+        lines.push(uiTParams(
+            'calendar.squareBlockCouples',
+            { times: coupleOnly.join(', ') },
+            `Couples only: Square still shows a 60-minute couples massage at ${coupleOnly.join(', ')}, and there is no couple room. Block couples on Square for those times. Leave singles and facials bookable.`
+        ));
+    }
+    if (singleOnly.length) {
+        lines.push(uiTParams(
+            'calendar.squareBlockSingles',
+            { times: singleOnly.join(', ') },
+            `Singles only: Square still shows a 60-minute Swedish massage at ${singleOnly.join(', ')}, and there is no single room. Block that single service on Square. Leave couples and facials bookable.`
+        ));
+    }
+    if (blockAll.length) {
+        lines.push(uiTParams(
+            'calendar.squareBlockAll',
+            { times: blockAll.join(', ') },
+            `No room for singles or couples at ${blockAll.join(', ')}. Block Square for those massages. Facials are not part of this check.`
+        ));
+    }
+    bar.hidden = false;
+    bar.style.display = 'block';
+    msg.textContent = lines.join(' ');
+}
+
+async function refreshSquareBlockHints() {
+    const date = document.getElementById('dateInput')?.value || '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    const force = squareBlockForceNext;
+    squareBlockForceNext = false;
+    const now = Date.now();
+    if (!force && squareBlockCache && squareBlockCache.date === date && (now - squareBlockCache.at) < 90000) {
+        applySquareBlockMarks();
+        return;
+    }
+    const gen = ++squareBlockFetchGen;
+    try {
+        const res = await fetch(`/api/availability-audit?date=${encodeURIComponent(date)}&duration_minutes=60`);
+        if (gen !== squareBlockFetchGen) return;
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        const byMin = collectSquareBlockHits(data);
+        const errSingle = data.single && data.single.square_fetch_error;
+        const errCouple = data.couple && data.couple.square_fetch_error;
+        squareBlockCache = {
+            date,
+            at: Date.now(),
+            byMin,
+            error: (!byMin.size && (errSingle || errCouple)) ? String(errSingle || errCouple) : '',
+        };
+        applySquareBlockMarks();
+    } catch (e) {
+        if (gen !== squareBlockFetchGen) return;
+        squareBlockCache = { date, at: Date.now(), byMin: new Map(), error: 'fetch' };
+        applySquareBlockMarks();
+    }
+}
+
 function updateNoRoomsAlert(data) {
     const container = document.getElementById('noRoomsAlertContainer');
     if (!container) return;
@@ -13241,6 +17431,14 @@ function formatTime(date) {
     return formatTimeCompactUS(date);
 }
 
+/** Time column: hour/minute in one color, smaller AM/PM set apart. */
+function formatCalendarTimeColumnHtml(date) {
+    const raw = formatTime(date);
+    const m = String(raw).match(/^(.*?)(AM|PM)$/i);
+    if (!m) return `<span class="time-slot-hm">${escapeHtml(raw)}</span>`;
+    return `<span class="time-slot-hm">${escapeHtml(m[1])}</span><span class="time-slot-mer">${escapeHtml(m[2].toUpperCase())}</span>`;
+}
+
 async function showAppointmentDetailModal(aptInput) {
     const modal = document.getElementById('appointmentDetailModal');
     const bodyEl = document.getElementById('appointmentDetailBody');
@@ -13443,19 +17641,69 @@ async function showAppointmentDetailModal(aptInput) {
         (apt.customer_id || '').trim()
             ? `<div class="detail-row customer-desk-notes-history-row"><span class="detail-label">${escapeHtml(uiT('deskNote.historyLabel', 'Front desk notes (saved)'))}</span><span class="detail-value" id="customerDeskNotesHistoryMount" data-customer-id="${escapeHtml((apt.customer_id || '').trim())}"><span class="desk-notes-history-loading">${escapeHtml(uiT('word.loading', 'Loading…'))}</span></span></div>`
             : '';
+    const squareStackCardHtml = squareStackParts(apt).length >= 2 ? (() => {
+        const parts = squareStackParts(apt);
+        const modeNow = (apt.square_stack_mode || 'sequential');
+        const room2Now = (apt.square_stack_room_2 || '').trim();
+        const preferredRoom2 = ['1', '3', '4', '2', '0', '6', '5'].find((r) => r !== String(apt.room || '')) || '1';
+        const room2Pick = (room2Now && room2Now !== String(apt.room || '') && room2Now !== 'UNASSIGNED') ? room2Now : preferredRoom2;
+        const pillText = (p) => {
+            const mins = Number(p.minutes) || 0;
+            const name = String(p.name || '').replace(/^\d+\s*(?:minutes|min)\b\s*/i, '').trim();
+            return (mins ? mins + 'm ' : '') + (name || p.name || '');
+        };
+        const pills = parts.map((p) => `<span class="square-stack-pill">${escapeHtml(pillText(p))}</span>`).join('<span class="square-stack-plus">+</span>');
+        const room2Options = validRooms.map((r) => `<option value="${r}" ${room2Pick === r ? 'selected' : ''}>${escapeHtml(r === 'UNASSIGNED' ? uiT('calendar.unassigned', 'UNASSIGNED') : formatRoomForPanel(r))}</option>`).join('');
+        const opt = (value, tone, title, sub) => `<label class="square-stack-opt square-stack-opt--${tone}"><input type="radio" name="squareStackMode" value="${value}" ${modeNow === value ? 'checked' : ''} ${!canEdit ? 'disabled' : ''} /><span class="square-stack-opt-title">${title}</span><span class="square-stack-opt-sub">${sub}</span></label>`;
+        return `<div class="square-stack-card">
+            <div class="square-stack-card-top">
+                <span class="square-stack-kicker">One Square booking</span>
+                <span class="square-stack-pills">${pills}</span>
+            </div>
+            <div class="square-stack-options">
+                ${opt('sequential', 'one', '1 person', 'back to back')}
+                ${opt('two_rooms', 'rooms', '2 rooms', 'same start')}
+                ${opt('couple', 'couple', 'Couples room', 'together')}
+            </div>
+            <label class="square-stack-room2-line" ${modeNow === 'two_rooms' ? '' : 'hidden'}>Second room <select class="modal-square-stack-room2" ${!canEdit ? 'disabled' : ''}>${room2Options}</select></label>
+        </div>`;
+    })() : '';
 
     const facialModalOptions =
         apt.is_facial_with_massage === true || isLuxury
             ? getFacialModalTherapistOptions(apt, date, therapists)
             : therapists;
+    const facialPortionCardHtml = apt.is_facial_with_massage && !serviceLooksLikeFacialOnly(apt.service || apt.display_service) ? `
+        <div class="facial-portion-card">
+            <div class="facial-portion-kicker">Facial portion</div>
+            <div class="facial-layout-choices">
+                <button type="button" class="facial-at-btn${(apt.facial_at || 'end') !== 'start' ? ' is-on' : ''}" data-at="end" ${!canEdit ? 'disabled' : ''}>Facial last</button>
+                <button type="button" class="facial-at-btn${apt.facial_at === 'start' ? ' is-on' : ''}" data-at="start" ${!canEdit ? 'disabled' : ''}>Facial first</button>
+            </div>
+            <label class="facial-portion-field">Facial specialist
+                <select class="modal-facial-specialist-select" ${!canEdit ? 'disabled' : ''} data-booking-id="${apt.booking_id}">
+                    <option value="">Same person does both</option>
+                    ${facialSpecialistChoiceNames(apt, therapists).map(t => `<option value="${escapeHtml(t)}" ${t === (apt.facial_specialist || '') ? 'selected' : ''}>${escapeHtml(facialSpecialistListLabel(t))}</option>`).join('')}
+                </select>
+            </label>
+            <label class="facial-portion-field">Facial room
+                <select class="modal-facial-room" ${!canEdit ? 'disabled' : ''}>
+                    <option value="" ${!(apt.facial_portion_room) || apt.facial_portion_room === apt.room ? 'selected' : ''}>Same room</option>
+                    ${validRooms.filter(r => r !== 'UNASSIGNED').map(r => `<option value="${r}" ${apt.facial_portion_room === r ? 'selected' : ''}>${escapeHtml(formatRoomForPanel(r))}</option>`).join('')}
+                </select>
+            </label>
+        </div>` : '';
 
     let html = `
         ${prepaymentReadonlyBanner}
         ${appointmentNotesBoxHtml}
         ${deskNotesHistoryRow}
+        ${squareStackCardHtml}
+        ${facialPortionCardHtml}
         <div class="modal-detail-columns">
             <div class="modal-detail-editable">
         <div class="detail-row"><span class="detail-label">${escapeHtml(uiT('detail.time', 'Time'))}</span><span class="detail-value">${escapeHtml(timeStr)}</span></div>
+        <div class="detail-row detail-row-arrival"><span class="detail-label">${escapeHtml(uiT('checkin.late', 'Late'))}</span><span class="detail-value"><span class="checkin-arrival-row">${checkinLateEditorHtml(apt, { disabled: !canEdit, hidden: !!appointmentEarlyFacts(apt) })}${checkinEarlyEditorHtml(apt, { disabled: !canEdit, hidden: !!appointmentLateFacts(apt) })}</span></span></div>
         <div class="detail-row"><span class="detail-label">${escapeHtml(uiT('detail.customer', 'Customer'))}</span><span class="detail-value"><span id="modalCustomerNameDisplay" class="modal-customer-name-display">${escapeHtml(apt.customer || '—')}</span></span></div>
         <div class="detail-row"><span class="detail-label">${escapeHtml(uiT('detail.phone', 'Phone'))}</span><span class="detail-value">${escapeHtml(apt.customer_phone || '—')}</span></div>
         <div class="detail-row"><span class="detail-label">${escapeHtml(uiT('detail.service', 'Service'))}</span><span class="detail-value">${escapeHtml(serviceDisplay)}</span></div>
@@ -13505,6 +17753,21 @@ async function showAppointmentDetailModal(aptInput) {
         </div>
         ` : ''}
         <div class="detail-row">
+            <span class="detail-label">${escapeHtml(uiT('detail.roomSplitLabel', 'Split rooms'))}</span>
+            <span class="detail-value modal-room-split-value">
+                <label class="modal-room-split-check" title="${escapeHtml(uiT('detail.roomSplitHint', 'The start stays in the room above. The last minutes move to the room you pick. Drag that later block to change its room.'))}">
+                    <input type="checkbox" class="modal-room-split-on" ${Number(apt.room_split_last_minutes) >= 15 && apt.room_split_room ? 'checked' : ''} ${!canEdit ? 'disabled' : ''} />
+                    ${escapeHtml(uiT('detail.roomSplitLast', 'Last'))}
+                </label>
+                <input type="number" min="15" step="15" class="modal-room-split-minutes" value="${Number(apt.room_split_last_minutes) >= 15 ? Number(apt.room_split_last_minutes) : 90}" ${!canEdit ? 'disabled' : ''} />
+                ${escapeHtml(uiT('detail.roomSplitMinutes', 'minutes in'))}
+                <select class="modal-room-split-room" ${!canEdit ? 'disabled' : ''}>
+                    <option value="UNASSIGNED" ${!(apt.room_split_room) ? 'selected' : ''}>${escapeHtml(uiT('calendar.unassigned', 'UNASSIGNED'))}</option>
+                    ${validRooms.filter(r => r !== 'UNASSIGNED').map(r => `<option value="${r}" ${apt.room_split_room === r ? 'selected' : ''}>${escapeHtml(formatRoomForPanel(r))}</option>`).join('')}
+                </select>
+            </span>
+        </div>
+        <div class="detail-row">
             <span class="detail-label">Masseuse</span>
             <span class="detail-value">
                 <select class="modal-therapist-select" ${!canEdit ? 'disabled' : ''} data-booking-id="${apt.booking_id}">
@@ -13513,19 +17776,8 @@ async function showAppointmentDetailModal(aptInput) {
                 ${modalAnyAvail ? ' <span class="original-any-available">(Book with any available)</span>' : ''}
             </span>
         </div>
-        ${apt.is_facial_with_massage ? `
-        <div class="detail-row">
-            <span class="detail-label">Facial Specialist</span>
-            <span class="detail-value">
-                <select class="modal-facial-specialist-select" ${!canEdit ? 'disabled' : ''} data-booking-id="${apt.booking_id}">
-                    <option value="">-- (one person did massage + facial)</option>
-                    ${facialModalOptions.map(t => `<option value="${t}" ${t === (apt.facial_specialist || '') ? 'selected' : ''}>${t}</option>`).join('')}
-                </select>
-            </span>
-        </div>
-        ` : ''}
-        ${isCouple ? `
-        <div class="detail-row">
+        ${(isCouple || squareStackParts(apt).length >= 2) ? `
+        <div class="detail-row square-stack-masseuse2-line" ${(isCouple || apt.square_stack_mode === 'two_rooms') ? '' : 'hidden'}>
             <span class="detail-label">Masseuse 2</span>
             <span class="detail-value">
                 <select class="modal-therapist-2-select" ${!canEdit ? 'disabled' : ''} data-booking-id="${apt.booking_id}">
@@ -13649,6 +17901,7 @@ async function showAppointmentDetailModal(aptInput) {
                                     date,
                                     therapist: repl,
                                     locked: true,
+                                    desk_picked: false,
                                     slot: 1,
                                 }),
                             });
@@ -13678,6 +17931,7 @@ async function showAppointmentDetailModal(aptInput) {
                                 date,
                                 therapist: t2,
                                 locked: true,
+                                desk_picked: false,
                                 slot: 2,
                             }),
                         });
@@ -13701,6 +17955,8 @@ async function showAppointmentDetailModal(aptInput) {
         loadCustomerDeskNotesHistoryInto(deskHistMount, (apt.customer_id || '').trim());
     }
     modal.dataset.bookingId = apt.booking_id;
+    bindLateEditors(bodyEl, [apt]);
+    bindEarlyEditors(bodyEl, [apt]);
     modal.style.display = 'flex';
     modal.setAttribute('aria-hidden', 'false');
     const detailContentEl = modal.querySelector('.appointment-detail-content');
@@ -13778,6 +18034,77 @@ async function showAppointmentDetailModal(aptInput) {
     }
 
     if (date && canEdit) {
+        async function saveSquareStackChoice(mode, room2) {
+            const parts = squareStackParts(apt);
+            const ev = (currentData && currentData.events) ? currentData.events.find(e => e.booking_id === apt.booking_id) : null;
+            if (ev && parts.length >= 2) {
+                if (ev._squareStackBaseType == null) {
+                    ev._squareStackBaseType = ((ev.square_stack_mode || '') === 'couple') ? 'single' : (ev.type || 'single');
+                }
+                ev.square_stack_mode = mode === 'sequential' ? null : mode;
+                ev.square_stack_room_2 = mode === 'two_rooms' ? room2 : null;
+                const startMs = new Date(ev.start_at).getTime();
+                if (mode === 'couple') {
+                    ev.type = 'couple';
+                    if (!['5', '6', '02D'].includes(String(ev.room || ''))) {
+                        if (!ev.square_stack_prev_room) ev.square_stack_prev_room = ev.room || 'UNASSIGNED';
+                        ev.room = '5';
+                        ev.room_locked = true;
+                    }
+                    const mins = Math.max.apply(null, parts.map((p) => Number(p.minutes) || 0));
+                    ev.end_at = new Date(startMs + mins * 60000).toISOString();
+                } else {
+                    ev.type = ev._squareStackBaseType || 'single';
+                    if (ev.square_end_at) ev.end_at = ev.square_end_at;
+                    const prevRoom = (ev.square_stack_prev_room || '').trim();
+                    if (prevRoom) {
+                        ev.room = prevRoom;
+                        ev.square_stack_prev_room = null;
+                        ev.room_locked = prevRoom !== 'UNASSIGNED';
+                    }
+                }
+                momDiscardStaleDayLoads();
+                momPaintCalendarKeepingPlace();
+            }
+            try {
+                const res = await fetch('/api/booking/square-stack', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        booking_id: apt.booking_id,
+                        date,
+                        mode,
+                        room_2: mode === 'two_rooms' ? room2 : null,
+                    }),
+                });
+                if (res.ok) {
+                    await loadDay({ soft: true });
+                    refreshModalFromData();
+                }
+            } catch (err) { console.error(err); }
+        }
+        bodyEl.querySelectorAll('input[name="squareStackMode"]').forEach((el) => {
+            el.addEventListener('change', () => {
+                const mode = el.value;
+                const roomLine = bodyEl.querySelector('.square-stack-room2-line');
+                const roomSel = bodyEl.querySelector('.modal-square-stack-room2');
+                const masseuse2Line = bodyEl.querySelector('.square-stack-masseuse2-line');
+                if (roomLine) roomLine.hidden = mode !== 'two_rooms';
+                if (masseuse2Line) masseuse2Line.hidden = mode !== 'two_rooms' && mode !== 'couple';
+                let room2 = roomSel ? roomSel.value : '';
+                if (mode === 'two_rooms' && (!room2 || room2 === 'UNASSIGNED' || room2 === apt.room)) {
+                    room2 = ['1', '3', '4', '2', '0', '6', '5'].find((r) => r !== String(apt.room || '')) || '1';
+                    if (roomSel) roomSel.value = room2;
+                }
+                void saveSquareStackChoice(mode, room2);
+            });
+        });
+        const stackRoom2 = bodyEl.querySelector('.modal-square-stack-room2');
+        if (stackRoom2) {
+            stackRoom2.addEventListener('change', () => {
+                void saveSquareStackChoice('two_rooms', stackRoom2.value);
+            });
+        }
         bodyEl.querySelectorAll('.modal-room-select').forEach(el => {
             el.addEventListener('change', async () => {
                 const room = el.value;
@@ -13830,6 +18157,36 @@ async function showAppointmentDetailModal(aptInput) {
                 }
             });
         });
+        bodyEl.querySelectorAll('.modal-room-split-on, .modal-room-split-minutes, .modal-room-split-room').forEach(el => {
+            el.addEventListener('change', async () => {
+                const onEl = bodyEl.querySelector('.modal-room-split-on');
+                const minEl = bodyEl.querySelector('.modal-room-split-minutes');
+                const roomEl = bodyEl.querySelector('.modal-room-split-room');
+                if (!onEl || !minEl || !roomEl) return;
+                const on = onEl.checked;
+                const mins = parseInt(minEl.value, 10);
+                try {
+                    const res = await fetch('/api/booking/room-split', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            booking_id: apt.booking_id,
+                            date,
+                            last_minutes: on ? mins : null,
+                            room: on ? roomEl.value : null,
+                        }),
+                    });
+                    if (res.ok) afterSave();
+                    else {
+                        const err = await res.json().catch(() => ({}));
+                        alert(err.detail || uiT('room.updateFailed', 'Could not update room.'));
+                    }
+                } catch (err) {
+                    console.error(err);
+                    alert(uiT('room.updateFailed', 'Could not update room.'));
+                }
+            });
+        });
         bodyEl.querySelectorAll('.modal-couple-02d-single-facial').forEach(el => {
             el.addEventListener('change', async () => {
                 try {
@@ -13857,7 +18214,7 @@ async function showAppointmentDetailModal(aptInput) {
         bodyEl.querySelectorAll('.modal-therapist-select').forEach(el => {
             el.addEventListener('change', async () => {
                 try {
-                    const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: apt.booking_id, date, therapist: el.value, locked: true, slot: 1 }) });
+                    const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: apt.booking_id, date, therapist: el.value, locked: true, desk_picked: true, slot: 1 }) });
                     if (res.ok) afterSave();
                 } catch (err) { console.error(err); }
             });
@@ -13865,7 +18222,7 @@ async function showAppointmentDetailModal(aptInput) {
         bodyEl.querySelectorAll('.modal-therapist-2-select').forEach(el => {
             el.addEventListener('change', async () => {
                 try {
-                    const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: apt.booking_id, date, therapist: el.value || '', locked: true, slot: 2 }) });
+                    const res = await fetch('/api/therapist', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: apt.booking_id, date, therapist: el.value || '', locked: true, desk_picked: true, slot: 2 }) });
                     if (res.ok) afterSave();
                 } catch (err) { console.error(err); }
             });
@@ -13942,6 +18299,9 @@ async function showAppointmentDetailModal(aptInput) {
         bodyEl.querySelectorAll('.modal-checkin-btn').forEach(btn => {
             btn.addEventListener('click', async () => {
                 const clientIndex = parseInt(btn.dataset.client, 10);
+                momDiscardStaleDayLoads();
+                if (clientIndex !== 2) apt.arrived_at_1 = new Date().toISOString();
+                else apt.arrived_at_2 = new Date().toISOString();
                 try {
                     const res = await fetch('/api/check-in', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ booking_id: apt.booking_id, date, client_index: clientIndex }) });
                     if (res.ok) afterSave();
@@ -13970,6 +18330,41 @@ async function showAppointmentDetailModal(aptInput) {
                 } catch (err) { console.error(err); }
             });
         });
+        async function saveFacialLayout(at, room) {
+            const ev = (currentData && currentData.events) ? currentData.events.find(e => e.booking_id === apt.booking_id) : null;
+            const roomVal = room && room !== apt.room ? room : null;
+            if (ev) {
+                ev.facial_at = at;
+                ev.facial_portion_room = roomVal;
+                momDiscardStaleDayLoads();
+                momPaintCalendarKeepingPlace();
+            }
+            try {
+                const res = await fetch('/api/booking/facial-layout', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ booking_id: apt.booking_id, date, at, room: roomVal }),
+                });
+                if (res.ok) {
+                    await loadDay({ soft: true });
+                    refreshModalFromData();
+                }
+            } catch (err) { console.error(err); }
+        }
+        bodyEl.querySelectorAll('.facial-at-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                bodyEl.querySelectorAll('.facial-at-btn').forEach((b) => b.classList.toggle('is-on', b === btn));
+                const roomSel = bodyEl.querySelector('.modal-facial-room');
+                void saveFacialLayout(btn.dataset.at || 'end', roomSel ? roomSel.value : '');
+            });
+        });
+        const facialRoomSel = bodyEl.querySelector('.modal-facial-room');
+        if (facialRoomSel) {
+            facialRoomSel.addEventListener('change', () => {
+                const onBtn = bodyEl.querySelector('.facial-at-btn.is-on');
+                void saveFacialLayout(onBtn && onBtn.dataset.at === 'start' ? 'start' : 'end', facialRoomSel.value);
+            });
+        }
         async function saveModalLuxuryMini() {
             const doneEl = bodyEl.querySelector('.modal-luxury-done');
             const sepEl = bodyEl.querySelector('.modal-luxury-separate-fs');
@@ -14310,11 +18705,16 @@ function appointmentPainReliefSiblingOverlap(appointment) {
     return false;
 }
 
+function painReliefOnSquareService(appointment) {
+    const combined = `${appointment && appointment.display_service || ''} ${appointment && appointment.service || ''}`.toLowerCase();
+    return combined.includes('pain relief') || combined.includes('pain-relief') || combined.includes('舒缓精油');
+}
+
 function appointmentPainReliefOilIconHtml(appointment) {
-    const show =
-        painReliefMentionedOnAppointment(appointment) || appointmentPainReliefSiblingOverlap(appointment);
-    if (!show) return '';
-    const t = escapeHtml(uiT('calendar.painReliefOilTitle', 'Pain relief oil add-on — charge at checkout (on Square booking).'));
+    const note = String((appointment && appointment.addon_note) || '').toLowerCase();
+    const addedAtDesk = note.includes('pain relief') || note.includes('pain-relief') || note.includes('舒缓精油');
+    if (!addedAtDesk || painReliefOnSquareService(appointment)) return '';
+    const t = escapeHtml(uiT('calendar.painReliefOilTitle', 'Pain relief oil added at check-in — not paid yet, charge at checkout.'));
     return `<span class="appointment-pain-relief-icon" title="${t}" aria-label="${t}">💲</span>`;
 }
 
@@ -14324,7 +18724,7 @@ function appointmentIsInProgressNow(appointment) {
     if (!dateStr || dateStr !== getTodayLocal()) return false;
     if (!appointment.start_at || !appointment.end_at) return false;
     const now = Date.now();
-    const startMs = new Date(appointment.start_at).getTime();
+    const startMs = calendarLayoutStartMs(appointment);
     let endMs = new Date(appointment.end_at).getTime();
     const neutral = appointment._roomViewSlice ? 0 : effectiveAddonTimeNeutralMinutes(appointment);
     if (neutral > 0 && !Number.isNaN(endMs)) endMs -= neutral * 60000;
@@ -14332,7 +18732,7 @@ function appointmentIsInProgressNow(appointment) {
     return now >= startMs && now < endMs;
 }
 
-/** Toggle .appointment-in-progress from data-start-at / data-end-at (runs ~1s on today’s calendar). */
+/** Toggle .appointment-in-progress from data-start-at / data-end-at (about once a minute on today’s calendar). */
 function syncAppointmentInProgressClasses() {
     const dateInput = document.getElementById('dateInput');
     const calendarContainer = document.getElementById('calendarContainer');
@@ -14341,6 +18741,7 @@ function syncAppointmentInProgressClasses() {
     const today = getTodayLocal();
     if (!calendarContainer || calendarContainer.style.display === 'none' || !selectedDate || selectedDate !== today) {
         document.querySelectorAll('.appointment-block.appointment-in-progress').forEach((el) => el.classList.remove('appointment-in-progress'));
+        document.querySelectorAll('.appointment-block.appointment-past').forEach((el) => el.classList.remove('appointment-past'));
         document.querySelectorAll('.phone-calendar-card--now').forEach((el) => el.classList.remove('phone-calendar-card--now'));
         return;
     }
@@ -14356,7 +18757,9 @@ function syncAppointmentInProgressClasses() {
         const startMs = new Date(s).getTime();
         const endMs = new Date(e).getTime();
         const on = !Number.isNaN(startMs) && !Number.isNaN(endMs) && now >= startMs && now < endMs;
+        const past = !on && !Number.isNaN(endMs) && endMs <= now;
         el.classList.toggle('appointment-in-progress', on);
+        el.classList.toggle('appointment-past', past);
     });
     document.querySelectorAll('.phone-calendar-card[data-start-at]').forEach((el) => {
         const s = el.getAttribute('data-start-at');
@@ -14396,8 +18799,9 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const flashDismissed = dateStr ? getUnassignedFlashDismissed(dateStr).has(appointment.booking_id) : true;
     const unassignedFlashClass = isUnassigned && !flashDismissed ? ' unassigned-flash' : '';
     const inProgressClass = appointmentIsInProgressNow(appointment) ? ' appointment-in-progress' : '';
+    const roomSplitClass = (appointment._roomViewSlice === 'room_split_first' || appointment._roomViewSlice === 'room_split_rest') ? ' appointment-room-split' : '';
     const davidGoldenClass = shouldShowDavidGoldenFun(byRoom, columnTherapist, appointment) ? ' appointment-block-david-golden' : '';
-    block.className = `appointment-block ${appointment.type} ${isUnassigned ? 'unassigned' : ''}${unassignedFlashClass} by-room-block${extraClass}${newClass}${inProgressClass}${davidGoldenClass}`;
+    block.className = `appointment-block ${appointment.type} ${isUnassigned ? 'unassigned' : ''}${unassignedFlashClass} by-room-block${extraClass}${newClass}${inProgressClass}${davidGoldenClass}${roomSplitClass}`;
     block.title = uiT('calendar.blockTitle', 'Double-click for full details. Drag to another column to reassign masseuse.');
     const couplesSlotN = parseCouplesSlotNoteFromAppointment(appointment);
     if (couplesSlotN != null && couplesSlotN >= 2) {
@@ -14411,7 +18815,9 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const displayEndTime = addonNeutralMin > 0
         ? new Date(endTime.getTime() - addonNeutralMin * 60000)
         : endTime;
-    if (appointment.start_at) block.dataset.startAt = appointment.start_at;
+    const layoutStartMs = calendarLayoutStartMs(appointment);
+    if (Number.isFinite(layoutStartMs)) block.dataset.startAt = new Date(layoutStartMs).toISOString();
+    else if (appointment.start_at) block.dataset.startAt = appointment.start_at;
     if (appointment.end_at && !Number.isNaN(displayEndTime.getTime())) {
         block.dataset.endAt = displayEndTime.toISOString();
     }
@@ -14420,12 +18826,13 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const slotStart = timeSlot.getTime();
     const eventStart = startTime.getTime();
     const eventEndLayout = displayEndTime.getTime();
+    const layoutStart = Number.isFinite(layoutStartMs) ? layoutStartMs : eventStart;
 
     const stepMin = slotStepMinutes > 0 ? slotStepMinutes : TIME_SLOT_MINUTES;
-    const offsetMinutes = (eventStart - slotStart) / (60 * 1000);
+    const offsetMinutes = (layoutStart - slotStart) / (60 * 1000);
     const topPercent = (offsetMinutes / stepMin) * 100;
 
-    const durationMinutesFullBlock = (eventEndLayout - eventStart) / (60 * 1000);
+    const durationMinutesFullBlock = (eventEndLayout - layoutStart) / (60 * 1000);
     const slotHeight = getCalendarSlotHeight();
     const heightPixels = (durationMinutesFullBlock / stepMin) * slotHeight;
     
@@ -14494,15 +18901,28 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const startShort = formatTimeCompactUS(startTime);
     const displayEndMs = displayEndTime.getTime();
     const durationMinutesForBadge = (displayEndMs - eventStart) / (60 * 1000);
-    const durRound = Math.max(0, Math.round(durationMinutesForBadge));
+    const lateFacts = appointmentLateFacts(appointment);
+    const earlyFacts = appointmentEarlyFacts(appointment);
+    if (lateFacts) block.classList.add('appointment-late');
+    if (earlyFacts) block.classList.add('appointment-early');
+    const durRound = Math.max(0, Math.round(durationMinutesForBadge) - (lateFacts ? lateFacts.mins : 0) + (earlyFacts ? earlyFacts.mins : 0));
     const durStr = formatDurationMinutes(durRound);
     const displayRoomForCard = (byRoom && appointment._displayRoomForCalendar) ? appointment._displayRoomForCalendar : appointment.room;
     const roomCompact = formatRoomForPanel(displayRoomForCard);
     const roomColClass = roomKeyToColumnClass(displayRoomForCard);
+    const roomNumForMark = (displayRoomForCard && displayRoomForCard !== 'UNASSIGNED' && displayRoomForCard !== 'ADDON')
+        ? roomKeyDisplayLabel(displayRoomForCard)
+        : '';
     const badgeLineHtml = (firstVisitBadge || loyaltyBadge)
         ? `<div class="appointment-badge-line">${firstVisitBadge}${loyaltyBadge}</div>`
         : '';
-    const boxTitle = escapeHtml(`${startShort} · ${durStr} · ${roomCompact}`);
+    const shiftTitle = lateFacts ? lateFacts.title : (earlyFacts ? earlyFacts.title : '');
+    const boxTitle = escapeHtml(`${startShort} · ${durStr} · ${roomCompact}${shiftTitle ? ' · ' + shiftTitle : ''}`);
+    const lateMarkHtml = lateFacts
+        ? `<div class="appointment-late-note${lateFacts.cause === 'us' ? ' appointment-late-note--us' : ''}" title="${escapeHtml(lateFacts.title)}">${lateCardNoteHtml(lateFacts)}</div>`
+        : (earlyFacts
+            ? `<div class="appointment-early-note" title="${escapeHtml(earlyFacts.title)}">${earlyCardNoteHtml(earlyFacts)}</div>`
+            : '');
     const sqHintLetters = isSquareOriCalendarHintOn() ? squareOriginalTherapistFirstThreeLetters(appointment) : '';
     const oriFullForHint = (appointment.original_therapist || '').trim();
     const sqHintInBoxHtml = sqHintLetters
@@ -14565,9 +18985,11 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         <div class="appointment-time-duration-box ${calendarDurationTierClass(durRound)}" title="${boxTitle}">
             ${sqHintInBoxHtml}
             <div class="appointment-time-duration-stack">
-            <span class="appointment-start-compact">${escapeHtml(startShort)}</span>
+            <span class="appointment-start-compact">${formatCalendarTimeColumnHtml(startTime)}</span>
             <span class="appointment-duration-compact">${escapeHtml(durStr)}</span>
-            <span class="appointment-room-compact ${roomColClass}">${escapeHtml(roomCompact)}</span>
+            ${roomNumForMark
+                ? `<span class="appointment-room-mark ${roomColClass}" title="${escapeHtml(roomCompact)}">${escapeHtml(roomNumForMark)}</span>`
+                : `<span class="appointment-room-compact ${roomColClass}">${escapeHtml(roomCompact)}</span>`}
             </div>
         </div>
         ${calendarMinimalMasseuseHtml}
@@ -14594,11 +19016,16 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     let serviceClass = isFacial ? ' appointment-headline-service-facial' : '';
     if (isLuxury) serviceClass += ' appointment-headline-service-luxury';
     if (isExclusive) serviceClass += ' appointment-headline-service-exclusive';
+    const roomSplitFacial = (serviceStr + ' ' + displayService).toLowerCase().includes('facial');
     const sliceServicePrefix = appointment._roomViewSlice === 'couple_massage'
         ? uiT('calendar.sliceCoupleMassage', 'Couples massage · ')
         : appointment._roomViewSlice === 'couple_facial'
             ? uiT('calendar.sliceFacialOne', 'Facial (1 client) · ')
-            : '';
+            : appointment._roomViewSlice === 'room_split_rest'
+                ? (roomSplitFacial
+                    ? uiT('calendar.sliceRoomSplitFacial', 'Facial · ')
+                    : uiT('calendar.sliceRoomSplit', 'Next room · '))
+                : '';
     const rawCatalogService = ((displayService && displayService.trim()) ? displayService.trim() : serviceStr);
     let serviceDisplayStr = calendarStripPainReliefOilFromServiceLine(sliceServicePrefix + uiCatalogLine(rawCatalogService));
     if (isCouple && !appointment._roomViewSlice) {
@@ -14617,7 +19044,9 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const bianStoneIconHtml = appointmentBianStoneIconHtml(appointment);
     const painReliefIconHtml = appointmentPainReliefOilIconHtml(appointment);
     const facialApptLabel = escapeHtml(uiT('calendar.facialApptAria', 'Facial appointment'));
-    const facialMaskFooterHtml = isFacial
+    const facialControlsHtml = facialPortionControlHtml(appointment, therapists, canEdit);
+    const facialPortionMarkHtml = packageFacialMarkHtml(appointment, facialControlsHtml);
+    const facialMaskFooterHtml = (isFacial && !facialPortionMarkHtml)
         ? `<div class="appointment-facial-mask-wrap" role="img" aria-label="${facialApptLabel}" title="${facialApptLabel}">${CALENDAR_FACIAL_MASK_SVG}</div>`
         : '';
     const loyaltyNameClass = isLoyaltyCustomer ? ' appointment-headline-name--loyalty' : '';
@@ -14625,8 +19054,12 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         ? `<span class="appointment-headline-masseuse-row">${bookedByBadge}</span>`
         : '';
     const serviceHeadlineHtml = escapeHtml(serviceDisplayStr).replace(/\n/g, '<br>');
-    const headlineMainInner = `<span class="appointment-headline-name${loyaltyNameClass}"${coupleNameTitle}>${escapeHtml(customerShort)}${occasionIconsHtml}</span><span class="appointment-headline-service${serviceClass}">${serviceHeadlineHtml}</span>${badge3S}${badgeLux}${badgeExc}${cuppingIconHtml}${bianStoneIconHtml}${painReliefIconHtml}${notesIndicatorHtml}`;
-    const headlineHtml = `<div class="appointment-headline appointment-headline--float-meta">${topRightMetaHtml}<div class="appointment-headline-main">${headlineMainInner}</div>${masseuseRowHtml}</div>`;
+    const squareStackNoteHtml = appointment._squareStackNote
+        ? `<span class="appointment-square-stack-note">${escapeHtml(appointment._squareStackNote)}</span>`
+        : '';
+    const googleReviewStarsHtml = checkoutGoogleReviewStarsHtml(appointment);
+    const headlineMainInner = `<span class="appointment-headline-name${loyaltyNameClass}"${coupleNameTitle}>${escapeHtml(customerShort)}${occasionIconsHtml}${googleReviewStarsHtml}</span><span class="appointment-headline-service${serviceClass}">${serviceHeadlineHtml}</span>${squareStackNoteHtml}${badge3S}${badgeLux}${badgeExc}${cuppingIconHtml}${bianStoneIconHtml}${painReliefIconHtml}${notesIndicatorHtml}`;
+    const headlineHtml = `<div class="appointment-headline appointment-headline--float-meta">${topRightMetaHtml}<div class="appointment-headline-main">${headlineMainInner}</div>${masseuseRowHtml}${lateMarkHtml}</div>`;
     const customerServiceRows = '';
     const roomWrapHtml = `<span class="room-wrap" title="${escapeHtml(lockTitle)}">
                 <span class="room-lock">${roomLocked ? '🔒' : '🔓'}</span>
@@ -14675,12 +19108,10 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         ? `<span class="appointment-time">${timeStr}</span>${mtRowHtml}`
         : `<span class="appointment-time">${timeStr}</span>${roomWrapHtml}${mtRowHtml}`;
     const roomRowHtml = byRoom ? `<div class="appointment-room-row">${roomWrapHtml}</div>` : '';
-    block.innerHTML = CALENDAR_CARD_MINIMAL
+    const blockBodyHtml = CALENDAR_CARD_MINIMAL
         ? `${prepaymentBadge}
-        ${davidGoldDecorHtml}
         ${headlineHtml}${facialMaskFooterHtml}`
         : `${prepaymentBadge}
-        ${davidGoldDecorHtml}
         ${headlineHtml}
         <div class="appointment-top-row">
             ${topRowContent}
@@ -14716,16 +19147,30 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         </div>
         ` : ''}
         ${isPast && !appointment.appointment_locked ? '<button type="button" class="unlock-past-btn">' + escapeHtml(uiT('modal.unlockPast', 'Unlock to edit')) + '</button>' : ''}${facialMaskFooterHtml}`;
+    block.innerHTML = `${davidGoldDecorHtml}${facialPortionMarkHtml}<div class="appointment-block-fit">${blockBodyHtml}</div>`;
+    const faceStartSplit = block.querySelector('.appt-face-split--start');
+    if (faceStartSplit) {
+        block.classList.add('appointment-facial-first');
+        const facePct = faceStartSplit.style.getPropertyValue('--face-pct');
+        if (facePct) block.style.setProperty('--face-pct', facePct);
+        const svc = block.querySelector('.appointment-headline-service');
+        if (svc) {
+            svc.classList.add('appointment-service-below-facial');
+            block.appendChild(svc);
+        }
+    }
     if (CALENDAR_CARD_MINIMAL) block.classList.add('appointment-block-minimal');
     else block.classList.remove('appointment-block-minimal');
-    if (isFacial) block.classList.add('appointment-has-facial-mask');
+    if (facialPortionMarkHtml) block.classList.remove('appointment-has-facial-mask');
+    else if (isFacial) block.classList.add('appointment-has-facial-mask');
     else block.classList.remove('appointment-has-facial-mask');
 
     const notesIndicator = block.querySelector('.appointment-notes-indicator');
     if (notesIndicator && notesText) {
         let tooltipEl = null;
         notesIndicator.addEventListener('mouseenter', () => {
-            if (tooltipEl && tooltipEl.parentNode) tooltipEl.remove();
+            dismissAppointmentNotesTooltips();
+            tooltipEl = null;
             const rect = notesIndicator.getBoundingClientRect();
             tooltipEl = document.createElement('div');
             tooltipEl.className = 'appointment-notes-tooltip';
@@ -14747,7 +19192,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
             tooltipEl.style.top = top + 'px';
         });
         notesIndicator.addEventListener('mouseleave', () => {
-            if (tooltipEl && tooltipEl.parentNode) tooltipEl.remove();
+            dismissAppointmentNotesTooltips();
             tooltipEl = null;
         });
     }
@@ -14806,6 +19251,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
                         date,
                         therapist: therapistSelect.value,
                         locked: true,
+                        desk_picked: true,
                         slot: 1
                     })
                 });
@@ -14918,6 +19364,105 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
             } catch (err) { console.error(err); }
         });
     }
+    const faceControls = block.querySelector('.appt-face-controls');
+    if (faceControls && dateStr && canEdit) {
+        faceControls.addEventListener('mousedown', (e) => e.stopPropagation());
+        faceControls.addEventListener('click', (e) => e.stopPropagation());
+        const paintFace = (patch) => {
+            Object.assign(appointment, patch);
+            const ev = (currentData && currentData.events) ? currentData.events.find((x) => x.booking_id === appointment.booking_id) : null;
+            if (ev) Object.assign(ev, patch);
+            if (typeof momDiscardStaleDayLoads === 'function') momDiscardStaleDayLoads();
+            if (typeof momPaintCalendarKeepingPlace === 'function') momPaintCalendarKeepingPlace();
+        };
+        faceControls.querySelectorAll('.appt-face-at').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const at = btn.dataset.at === 'start' ? 'start' : 'end';
+                paintFace({ facial_at: at });
+                try {
+                    const res = await fetch('/api/booking/facial-layout', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            booking_id: appointment.booking_id,
+                            date: dateStr,
+                            at,
+                            room: appointment.facial_portion_room || null,
+                        }),
+                    });
+                    if (res.ok) loadDay({ soft: true });
+                } catch (err) { console.error(err); }
+            });
+        });
+        const faceWho = faceControls.querySelector('.appt-face-who-btn');
+        if (faceWho) {
+            faceWho.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                block.draggable = false;
+            });
+            faceWho.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const already = document.querySelector('.appt-face-who-menu');
+                closeFacialWhoMenus();
+                if (already) {
+                    block.draggable = true;
+                    return;
+                }
+                const names = facialSpecialistChoiceNames();
+                const menu = document.createElement('div');
+                menu.className = 'appt-face-who-menu';
+                const current = (appointment.facial_specialist || '').trim();
+                const row = (value, label, on) => `<button type="button" class="appt-face-who-opt${on ? ' is-on' : ''}" data-name="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
+                menu.innerHTML = row('', 'Same person', !current) + names.map((n) => row(n, facialSpecialistListLabel(n), n === current)).join('');
+                document.body.appendChild(menu);
+                const card = block.getBoundingClientRect();
+                const rect = faceWho.getBoundingClientRect();
+                const menuWidth = Math.max(96, Math.min(card.width - 8, window.innerWidth - 16));
+                const left = Math.max(8, Math.min(card.left + 4, window.innerWidth - menuWidth - 8));
+                menu.style.width = menuWidth + 'px';
+                menu.style.left = left + 'px';
+                const menuHeight = 118;
+                if (rect.top - menuHeight > 8) {
+                    menu.style.top = (rect.top - 4) + 'px';
+                    menu.style.transform = 'translateY(-100%)';
+                } else {
+                    menu.style.top = Math.min(rect.bottom + 4, window.innerHeight - menuHeight - 8) + 'px';
+                }
+                menu.addEventListener('mousedown', (ev) => ev.stopPropagation());
+                menu.querySelectorAll('.appt-face-who-opt').forEach((opt) => {
+                    opt.addEventListener('click', async (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        const therapist = opt.dataset.name || null;
+                        closeFacialWhoMenus();
+                        block.draggable = true;
+                        paintFace({ facial_specialist: therapist });
+                        try {
+                            const res = await fetch('/api/booking/facial-specialist', {
+                                method: 'PUT',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ booking_id: appointment.booking_id, date: dateStr, therapist }),
+                            });
+                            if (res.ok) loadDay({ soft: true });
+                        } catch (err) { console.error(err); }
+                    });
+                });
+                setTimeout(() => {
+                    const close = (ev) => {
+                        if (menu.contains(ev.target) || ev.target === faceWho) return;
+                        closeFacialWhoMenus();
+                        block.draggable = true;
+                        document.removeEventListener('mousedown', close, true);
+                    };
+                    document.addEventListener('mousedown', close, true);
+                }, 0);
+            });
+        }
+    }
 
     // Single click: dismiss unassigned flash so it stops flashing
     block.addEventListener('click', function(e) {
@@ -14955,6 +19500,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
                         date,
                         therapist: therapistSelect2.value,
                         locked: true,
+                        desk_picked: true,
                         slot: 2
                     })
                 });
@@ -15036,6 +19582,9 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         btn.addEventListener('click', async () => {
             if (!date) return;
             const clientIndex = parseInt(btn.dataset.client, 10);
+            momDiscardStaleDayLoads();
+            if (clientIndex !== 2) appointment.arrived_at_1 = new Date().toISOString();
+            else appointment.arrived_at_2 = new Date().toISOString();
             try {
                 const res = await fetch('/api/check-in', {
                     method: 'POST',
@@ -15362,6 +19911,22 @@ function showUnassigned(events) {
     }
 }
 
+/** Rows fully before the current slot recede. The current half hour and everything after stay clear. */
+function syncCalendarPastRows(grid, pastBeforeIndex) {
+    if (!grid) return;
+    const cutoff = pastBeforeIndex > 0 ? pastBeforeIndex : 0;
+    const mark = (el, idx) => {
+        if (Number.isNaN(idx)) return;
+        el.classList.toggle('calendar-past', cutoff > 0 && idx < cutoff);
+    };
+    grid.querySelectorAll('[data-slot-index]').forEach((el) => {
+        mark(el, parseInt(el.dataset.slotIndex, 10));
+    });
+    grid.querySelectorAll('.appointment-cell[data-time-slot]').forEach((el) => {
+        mark(el, parseInt(el.dataset.timeSlot, 10));
+    });
+}
+
 // Current time line management
 let currentTimeLineInterval = null;
 
@@ -15381,6 +19946,7 @@ function updateCurrentTimeLine() {
     const today = getTodayLocal();
     if (selectedDate !== today) {
         syncAppointmentInProgressClasses();
+        document.querySelectorAll('.calendar-past').forEach((el) => el.classList.remove('calendar-past'));
         return;
     }
     
@@ -15399,88 +19965,111 @@ function updateCurrentTimeLine() {
     const timeLineParent = momCalendarTimeLineScrollParent();
     timeLineParent.appendChild(timeLine);
     
+    let placedSlot = '';
+    let rowTop = 0;
+    let rowH = 0;
+    let lastMinuteKey = -1;
+    let maxSlotIdx = -1;
+    let lineTopWritten = '';
+
     const updatePosition = () => {
         const now = new Date();
         const currentHour = now.getHours();
         const currentMinute = now.getMinutes();
-        const currentSecond = now.getSeconds();
-        const currentMs = now.getMilliseconds();
+        const minuteKey = currentHour * 60 + currentMinute;
 
         const grid = document.getElementById('calendarGrid');
-        syncAppointmentInProgressClasses();
+        if (minuteKey !== lastMinuteKey) {
+            lastMinuteKey = minuteKey;
+            syncAppointmentInProgressClasses();
+        }
         if (!grid) {
             timeLine.style.display = 'none';
             return;
         }
-        
+
         const slot0El = grid.querySelector('.time-slot[data-slot-index="0"]') || grid.querySelector('.time-slot');
         if (!slot0El) {
             timeLine.style.display = 'none';
             return;
         }
-        
+
         if (currentHour < START_HOUR || currentHour >= END_HOUR) {
             timeLine.style.display = 'none';
-            grid.querySelectorAll('.current-time-slot').forEach(el => el.classList.remove('current-time-slot'));
+            if (placedSlot !== '') {
+                grid.querySelectorAll('.current-time-slot').forEach(el => el.classList.remove('current-time-slot'));
+                placedSlot = '';
+            }
+            syncCalendarPastRows(grid, currentHour >= END_HOUR ? 10000 : 0);
             return;
         }
-        
+
         timeLine.style.display = 'block';
-        
-        // Minutes from calendar start (START_HOUR), including ms for smoother placement
+
         const minutesFromStart = (currentHour - START_HOUR) * 60 + currentMinute;
-        const totalMinutes = minutesFromStart + currentSecond / 60 + currentMs / 60000;
         const slotStep = (() => {
             const raw = grid.dataset.calendarSlotStep;
             const n = raw != null ? parseInt(raw, 10) : TIME_SLOT_MINUTES;
             return n === 30 || n === 15 ? n : TIME_SLOT_MINUTES;
         })();
-        let maxSlotIdx = 0;
-        grid.querySelectorAll('.time-slot[data-slot-index]').forEach((el) => {
-            const i = parseInt(el.dataset.slotIndex, 10);
-            if (!Number.isNaN(i)) maxSlotIdx = Math.max(maxSlotIdx, i);
-        });
-        let rowIdx = Math.floor(totalMinutes / slotStep);
+        if (maxSlotIdx < 0) {
+            const slotEls = grid.querySelectorAll('.time-slot[data-slot-index]');
+            maxSlotIdx = 0;
+            if (slotEls.length) {
+                const lastIdx = parseInt(slotEls[slotEls.length - 1].dataset.slotIndex, 10);
+                if (!Number.isNaN(lastIdx)) maxSlotIdx = lastIdx;
+            }
+        }
+        let rowIdx = Math.floor(minutesFromStart / slotStep);
         rowIdx = Math.max(0, Math.min(rowIdx, maxSlotIdx));
-        const slotStartMin = rowIdx * slotStep;
-        let frac = (totalMinutes - slotStartMin) / slotStep;
+        const slotStr = String(rowIdx);
+
+        if (placedSlot !== slotStr) {
+            if (placedSlot !== '') {
+                grid.querySelectorAll('.current-time-slot').forEach(el => el.classList.remove('current-time-slot'));
+            }
+            const timeSlotEls = grid.querySelectorAll('.time-slot[data-slot-index="' + slotStr + '"]');
+            const timeSlotEl = timeSlotEls[0] || null;
+            const staffCellEl = grid.querySelector('.staff-col-cell[data-slot-index="' + slotStr + '"]');
+            const roomsCellEl = grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]');
+            const capacityCellEl = grid.querySelector('.capacity-cell[data-slot-index="' + slotStr + '"]');
+            timeSlotEls.forEach((el) => el.classList.add('current-time-slot'));
+            if (staffCellEl) staffCellEl.classList.add('current-time-slot');
+            if (roomsCellEl) roomsCellEl.classList.add('current-time-slot');
+            if (capacityCellEl) capacityCellEl.classList.add('current-time-slot');
+            grid.querySelectorAll('.appointment-cell[data-time-slot="' + slotStr + '"]').forEach(el => el.classList.add('current-time-slot'));
+            syncCalendarPastRows(grid, rowIdx);
+
+            // Anchor on an appointment cell (not the sticky time column) so the line matches the row.
+            const anchor = grid.querySelector('.appointment-cell[data-time-slot="' + slotStr + '"]')
+                || grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]')
+                || timeSlotEl
+                || slot0El;
+            const c = momCalendarTimeLineScrollParent();
+            const ar = anchor.getBoundingClientRect();
+            const cr = c.getBoundingClientRect();
+            rowTop = ar.top - cr.top + c.scrollTop;
+            rowH = ar.height > 0 ? ar.height : (anchor.offsetHeight || getCalendarSlotHeight());
+            placedSlot = slotStr;
+        }
+
+        const placedIdx = parseInt(placedSlot, 10) || 0;
+        const slotStartMin = placedIdx * slotStep;
+        let frac = (minutesFromStart - slotStartMin) / slotStep;
         if (frac < 0) frac = 0;
         if (frac > 1) frac = 1;
-
-        grid.querySelectorAll('.current-time-slot').forEach(el => el.classList.remove('current-time-slot'));
-        const slotStr = String(rowIdx);
-        const timeSlotEl = grid.querySelector('.time-slot[data-slot-index="' + slotStr + '"]');
-        const staffCellEl = grid.querySelector('.staff-col-cell[data-slot-index="' + slotStr + '"]');
-        const roomsCellEl = grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]');
-        const capacityCellEl = grid.querySelector('.capacity-cell[data-slot-index="' + slotStr + '"]');
-        if (timeSlotEl) timeSlotEl.classList.add('current-time-slot');
-        if (staffCellEl) staffCellEl.classList.add('current-time-slot');
-        if (roomsCellEl) roomsCellEl.classList.add('current-time-slot');
-        if (capacityCellEl) capacityCellEl.classList.add('current-time-slot');
-        grid.querySelectorAll('.appointment-cell[data-time-slot="' + slotStr + '"]').forEach(el => el.classList.add('current-time-slot'));
-
-        // Use viewport geometry + scroll: grid was position:static so offsetTop chained past #calendarGrid
-        // and grid.offsetTop + cell.offsetTop mixed roots (~one row / ~30 min off). Anchor on appointment-cell
-        // (not sticky time column) for the row band height.
-        const anchor = grid.querySelector('.appointment-cell[data-time-slot="' + slotStr + '"]')
-            || grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]')
-            || timeSlotEl
-            || slot0El;
-        const c = momCalendarTimeLineScrollParent();
-        const ar = anchor.getBoundingClientRect();
-        const cr = c.getBoundingClientRect();
-        const rowTop = ar.top - cr.top + c.scrollTop;
-        const rowH = ar.height > 0 ? ar.height : (anchor.offsetHeight || getCalendarSlotHeight());
-        const topPosition = rowTop + frac * rowH;
-        const containerPadding = 15;
-        
-        timeLine.style.top = `${topPosition}px`;
-        timeLine.style.left = `${containerPadding}px`;
-        timeLine.style.width = `calc(100% - ${containerPadding * 2}px)`;
+        const topStr = (rowTop + frac * rowH).toFixed(1) + 'px';
+        if (lineTopWritten !== topStr) {
+            const containerPadding = 15;
+            timeLine.style.top = topStr;
+            timeLine.style.left = containerPadding + 'px';
+            timeLine.style.width = 'calc(100% - ' + (containerPadding * 2) + 'px)';
+            lineTopWritten = topStr;
+        }
     };
 
     updatePosition();
-    currentTimeLineInterval = setInterval(updatePosition, 250);
+    currentTimeLineInterval = setInterval(updatePosition, 5000);
 }
 
 /** Re-apply language to dynamic UI (after toggling EN / 中文 / 中英). */
@@ -15515,6 +20104,7 @@ function momApplyLanguage() {
         renderCalendar(currentData);
         showUnassigned(currentData.events);
         updateNoRoomsAlert(currentData);
+        void refreshSquareBlockHints();
         updateNoRoomBookingAlert(currentData);
     }
     const detailModal = document.getElementById('appointmentDetailModal');
