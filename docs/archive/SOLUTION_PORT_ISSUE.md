@@ -1,6 +1,6 @@
 # 解决方案：端口8000被占用
 
-> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](../../README_FASTAPI.md#quick-start)。
 
 ## 问题
 有多个旧服务器进程占用端口8000，无法正常停止。

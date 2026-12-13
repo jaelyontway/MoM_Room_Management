@@ -1,6 +1,6 @@
 # 修复服务器问题
 
-> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](../../README_FASTAPI.md#quick-start)。
 
 ## 问题
 - `/api/status` 返回 404

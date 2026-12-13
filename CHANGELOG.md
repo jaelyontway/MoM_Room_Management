@@ -1,5 +1,25 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Archive superseded Dashboard guides
+
+- **Before** — 11 份旧指南与当前 Quick Start 同在根目录，仓库还保留了两个一次性脚本。
+- **What changed** — 将 11 份旧指南移入 `docs/archive/` 并修正引用，删除独立的刷新代码片段与 Square 重构脚本。
+- **Why it works** — 归档保留历史说明并指向当前入口，移除的脚本没有被 Dashboard 启动路径或测试引用。
+- **Code references** — 删除前的 `add_auto_refresh.js:1` 是供复制的片段，`tools/refactor_square_range.py:1` 是一次性改写工具。
+
+  ```javascript
+  // Add this after the existing code in app.js
+
+  let autoRefreshInterval = null;
+  ```
+
+  ```python
+  p = Path(__file__).resolve().parent.parent / "app" / "square_service.py"
+  text = p.read_text(encoding="utf-8")
+  ```
+
+- **References** — `docs/archive/README.md:1` 是归档索引，`README_FASTAPI.md:147` 链接到归档，`PROJECT_SUMMARY.md:26` 和 `readme_jaelyn.md:163` 更新了旧指南位置。
+
 ## 2026-12-12 — Lock Room toolbar label
 
 - **Before** — 顶部选卡入口显示 `Lock`，旧的整天解锁入口显示锁图标。

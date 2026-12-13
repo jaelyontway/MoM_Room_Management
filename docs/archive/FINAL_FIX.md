@@ -1,6 +1,6 @@
 # 最终解决方案 - 服务器运行旧代码
 
-> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](../../README_FASTAPI.md#quick-start)。
 
 ## 问题确认
 服务器只注册了 `/` 和 `/api/day`，没有 `/api/status`，说明运行的是旧代码。

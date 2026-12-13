@@ -1,6 +1,6 @@
 # 手动操作步骤 - 启动服务器
 
-> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](../../README_FASTAPI.md#quick-start)。
 
 ## 步骤 1: 停止所有服务器
 

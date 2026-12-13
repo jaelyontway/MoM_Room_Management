@@ -1,6 +1,6 @@
 # 服务器状态总结
 
-> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](../../README_FASTAPI.md#quick-start)。
 
 ## 当前情况
 - ✅ 代码中 `/api/status` 路由已正确定义（第80行）
