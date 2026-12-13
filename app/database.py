@@ -305,6 +305,9 @@ def migrate_customer_hours_snapshot_booked_by_counts():
 def init_db():
     """Initialize database - create all tables and run migrations."""
     Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        if not _column_exists(conn, "room_assignments", "auto_facial_room"):
+            conn.execute(text("ALTER TABLE room_assignments ADD COLUMN auto_facial_room VARCHAR"))
     try:
         migrate_booking_overrides()
         migrate_booking_prepayment_override()

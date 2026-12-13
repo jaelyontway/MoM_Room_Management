@@ -1,5 +1,7 @@
 # Quick Setup Guide - New Computer
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## Prerequisites
 
 - Python 3.8+ installed
@@ -51,7 +53,7 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ### Option 3: Using kill ports script first (if port is busy)
 ```powershell
 # On Windows PowerShell
-.\kill_ports.ps1
+.\restart_server.ps1
 python .\run_fresh.py
 ```
 
@@ -69,10 +71,10 @@ If port 8000 is busy, the script will automatically try ports 8001-8010, or 9000
 To manually kill processes on ports:
 ```powershell
 # Windows PowerShell
-.\kill_ports.ps1
+.\restart_server.ps1
 
 # Or manually:
-Get-NetTCPConnection -LocalPort 8000 | Select-Object -ExpandProperty OwningProcess | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 ### Module Not Found Errors

@@ -1,7 +1,15 @@
-# Start the TEST dashboard (uses full path to Python if python not in PATH)
-$py = "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe"
-if (-not (Test-Path $py)) {
-    $py = "python"
+# Start the Dashboard from the project directory. The existing launcher defaults to LAN access.
+param([switch]$Local)
+
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    $launcher = Join-Path $PSScriptRoot 'run.py'
+    $launchArgs = @()
+    if (-not $Local) {
+        $launchArgs += '--lan'
+    }
+    & python $launcher @launchArgs
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
 }
-# Use 0.0.0.0 so you can open the app on your phone at http://YOUR_PC_IP:8000
-& $py -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000

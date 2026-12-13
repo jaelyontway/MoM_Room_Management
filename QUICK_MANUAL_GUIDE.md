@@ -1,11 +1,13 @@
 # 快速手动操作指南
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 🚀 最简单的方法（3步）
 
 ### 1️⃣ 停止所有服务器
 在 PowerShell 中运行：
 ```powershell
-Get-Process python | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 ### 2️⃣ 启动服务器
@@ -30,7 +32,7 @@ cd C:\Users\jaely\square-bookings-sync
 
 ### 步骤 3: 停止所有 Python 进程
 ```powershell
-Get-Process python | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 ### 步骤 4: 启动服务器
@@ -54,7 +56,7 @@ Starting server on http://127.0.0.1:8001
 
 ### 步骤 5: 测试（在另一个终端窗口）
 ```bash
-python test_port_8001.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 或者直接在浏览器访问：
@@ -94,7 +96,7 @@ python test_port_8001.py
 
 3. **运行验证**
    ```bash
-   python verify_server_config.py
+   python -m tools.diagnostics.verify_server_config
    ```
 
 ---

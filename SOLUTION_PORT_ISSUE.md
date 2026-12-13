@@ -1,5 +1,7 @@
 # 解决方案：端口8000被占用
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 问题
 有多个旧服务器进程占用端口8000，无法正常停止。
 
@@ -49,7 +51,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-reload
 
 运行后，测试：
 ```bash
-python final_test.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 或者访问浏览器：

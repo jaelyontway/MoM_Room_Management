@@ -203,11 +203,11 @@
             if (!key || typeof key !== 'string') return '—';
             const t = key.trim();
             const hr = t.match(/(\d+(?:\.\d+)?)\s*(?:hr|hrs|hour|hours)\b/i);
-            if (hr) return hr[1] + ' hr';
+            if (hr) return hr[1] + 'hr';
             const hShort = t.match(/\b(\d+(?:\.\d+)?)\s*h\b/i);
-            if (hShort) return hShort[1] + ' hr';
+            if (hShort) return hShort[1] + 'hr';
             const min = t.match(/(\d+)\s*(?:min|minutes?)\b/i);
-            if (min) return min[1] + ' min';
+            if (min) return min[1] + 'min';
             return '—';
         }
 

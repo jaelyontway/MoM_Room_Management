@@ -1,14 +1,9 @@
-
 @echo off
-set PY=python
-if exist "%LOCALAPPDATA%\Programs\Python\Python314\python.exe" set PY=%LOCALAPPDATA%\Programs\Python\Python314\python.exe
-echo.
-echo === To open on your phone ===
-echo 1. Phone and PC on the SAME WiFi
-echo 2. In browser on phone type:  http://YOUR_PC_IP:8000
-echo    (Find PC IP: run "ipconfig" and look for IPv4 Address, e.g. 192.168.1.5)
-echo.
-REM Use 0.0.0.0 so the app accepts connections from phone/other devices
-"%PY%" -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+pushd "%~dp0" || exit /b 1
+echo Open the URL shown below on this PC.
+echo For phone access on the same Wi-Fi, replace 0.0.0.0 with this PC's IPv4 address.
+python "%~dp0run.py" --lan
+set "SERVER_EXIT=%ERRORLEVEL%"
+popd
 pause
-
+exit /b %SERVER_EXIT%

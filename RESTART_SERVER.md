@@ -18,7 +18,7 @@
 ### 2. 验证配置
 运行这个命令确认配置正确：
 ```bash
-python verify_server_config.py
+python -m tools.diagnostics.verify_server_config
 ```
 
 应该看到：

@@ -14,6 +14,7 @@ class RoomAssignment(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     date = Column(String, nullable=False)  # YYYY-MM-DD format
     reason = Column(Text, nullable=True)  # Reason if unassigned
+    auto_facial_room = Column(String, nullable=True)
 
 
 class RoomAssignmentUndo(Base):

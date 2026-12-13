@@ -1,9 +1,12 @@
 // Calendar grid application
 let currentData = null;
+const pendingRoomLocks = new Map();
+let roomLockSelection = null;
+let roomLockBatchesSaving = 0;
+let roomLockCardsNeedPaint = false;
+const roomLockDatesToRefresh = new Set();
 let momDayLayoutUnlockPendingDate = '';
 let momDayLayoutUnlockOnEscape = null;
-let momDayLayoutLockPendingDate = '';
-let momDayLayoutLockOnEscape = null;
 
 /** Update one event in memory so UI can refresh without waiting on GET /api/day (heavy Square + room assigner). */
 function patchEventInCurrentData(bookingId, patch) {
@@ -798,19 +801,8 @@ function bindCheckinGoogleReviewTip() {
     });
 }
 
-function initGoogleReviewsImport() {
+function initGoogleReviewStars() {
     bindCheckinGoogleReviewTip();
-    const btn = document.getElementById('checkoutGoogleReviewsBtn');
-    const input = document.getElementById('checkoutGoogleReviewsFile');
-    if (btn && input && !btn.dataset.bound) {
-        btn.dataset.bound = '1';
-        btn.addEventListener('click', () => input.click());
-        input.addEventListener('change', () => {
-            const f = input.files && input.files[0];
-            input.value = '';
-            void importGoogleReviewsFile(f);
-        });
-    }
     void loadGoogleReviewsIndex().then((data) => {
         applyGoogleReviewsIndex(data);
         refreshCheckoutGoogleReviewStars();
@@ -1013,13 +1005,9 @@ function addRescheduleAlerts(items) {
 
 let calendarViewMode = 'room'; // 'room' (default) | 'therapist'
 const TIME_SLOT_MINUTES = 15;
-/** Calendar column width (px): bed/slot summary + Single/Couple counts by appointment length. */
-const CALENDAR_CAPACITY_COL_PX = 188;
 /** New bookings that could fit entirely in window [slotStart, slotStart+duration). */
 const APPOINTMENT_CAP_DURATIONS_MIN = [60, 90, 120, 150, 180];
 const PHYSICAL_ROOM_IDS_CAP = ['0', '1', '2', '3', '4', '5', '6'];
-/** Calendar grid: left column width for per-slot masseuse busy / available counts */
-const CALENDAR_STAFF_COL_PX = 52;
 // Room display order in room view: Rm 0, Rm 2, Rm 1, then 3–6, 02D, UNASSIGNED
 const CALENDAR_ROOM_LIST = ['0', '2', '1', '3', '4', '5', '6', '02D', 'UNASSIGNED'];
 /** Off: 02C stays its own column under Couples. True would hide that column and draw the couple across Rm 0 and Rm 2. */
@@ -1027,9 +1015,6 @@ const CALENDAR_02C_CENTER_PREVIEW = false;
 /** Top header groups in room view (must cover every column in CALENDAR_ROOM_LIST). */
 const CALENDAR_ROOM_GROUP_SINGLE = new Set(['0', '2', '1', '3', '4']);
 const CALENDAR_ROOM_GROUP_COUPLE = new Set(['5', '6', '02D']);
-/** Left "Rooms available" column order — matches room view (no UNASSIGNED). */
-const ROOMS_AVAILABLE_COL_ORDER = CALENDAR_ROOM_LIST.filter((r) => r !== 'UNASSIGNED');
-
 /** Couple in Rm 5, 6, or 02D with “only one client gets the facial” — backend sends facial_segment_start_at. */
 const COUPLE_FACIAL_SPLIT_ROOMS = new Set(['5', '6', '02D']);
 
@@ -1064,82 +1049,78 @@ function appointmentRoomSplitMs(ev) {
     return { split, dest, start, end, last };
 }
 
-/** True if ev occupies physical roomId during [slotStartMs, slotEndMs). */
-function eventUsesPhysicalRoomInSlot(ev, slotStartMs, slotEndMs, roomId) {
+/** Visit occupied time ranges using the same room mapping for capacity and conflict checks. */
+function visitEventPhysicalRoomRanges(ev, visit) {
     if (!ev || ev.room === 'UNASSIGNED' || ev.room === 'ADDON') return false;
+    const use = (room, start, end) => {
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return false;
+        if (room === '02D') return visit('0', start, end) || visit('2', start, end);
+        return PHYSICAL_ROOM_IDS_CAP.includes(room) && visit(room, start, end);
+    };
     const stackParts = squareStackParts(ev);
     if ((ev.square_stack_mode || '').trim() === 'two_rooms' && stackParts.length >= 2) {
         const stackStart = calendarLayoutStartMs(ev);
-        if (!Number.isFinite(stackStart)) return false;
-        const occupies = (room, minutes) => {
-            const end = stackStart + Number(minutes) * 60000;
-            if (!(slotStartMs < end && slotEndMs > stackStart)) return false;
-            const r = String(room || '').trim();
-            if (!r || r === 'UNASSIGNED' || r === 'ADDON') return false;
-            if (r === '02D') return roomId === '0' || roomId === '2';
-            return r === roomId;
-        };
-        return occupies(ev.room, stackParts[0].minutes) || occupies(ev.square_stack_room_2, stackParts[1].minutes);
+        return use(ev.room, stackStart, stackStart + Number(stackParts[0].minutes) * 60000)
+            || use((ev.square_stack_room_2 || '').trim(), stackStart, stackStart + Number(stackParts[1].minutes) * 60000);
     }
     const pkgFace = packageFacialWindow(ev);
     const pkgRoom = (ev.facial_portion_room || '').trim();
     if (pkgFace && pkgRoom && pkgRoom !== ev.room && pkgRoom !== 'UNASSIGNED' && pkgRoom !== 'ADDON') {
-        const hit = (room, a, b) => {
-            if (!(slotStartMs < b && slotEndMs > a)) return false;
-            if (room === '02D') return roomId === '0' || roomId === '2';
-            return room === roomId;
-        };
         if (pkgFace.at === 'start') {
-            return hit(pkgRoom, pkgFace.start, pkgFace.split) || hit(ev.room, pkgFace.split, pkgFace.end);
+            return use(pkgRoom, pkgFace.start, pkgFace.split) || use(ev.room, pkgFace.split, pkgFace.end);
         }
-        return hit(ev.room, pkgFace.start, pkgFace.split) || hit(pkgRoom, pkgFace.split, pkgFace.end);
+        return use(ev.room, pkgFace.start, pkgFace.split) || use(pkgRoom, pkgFace.split, pkgFace.end);
     }
     const start = calendarLayoutStartMs(ev);
     let busyEnd = eventPhysicalRoomBusyEndMs(ev);
     if (!Number.isFinite(busyEnd)) busyEnd = new Date(ev.end_at).getTime();
-    if (start >= slotEndMs || busyEnd <= slotStartMs) return false;
     const fs = coupleSplitFacialStartMs(ev);
     const cr = ev.room;
     if (fs != null && (cr === '02D' || cr === '5' || cr === '6')) {
         const fr = (ev.facial_portion_room || '').trim();
         if (cr === '02D') {
-            if (roomId === '0') {
-                const massageBusyEnd = Math.min(busyEnd, fs);
-                return slotStartMs < massageBusyEnd && slotEndMs > start;
-            }
-            if (roomId === '2') {
-                return slotStartMs < busyEnd && slotEndMs > start;
-            }
-            if (fr && fr !== '2' && fr === roomId) {
-                return slotStartMs < busyEnd && slotEndMs > fs;
-            }
-            return false;
+            return use('0', start, Math.min(busyEnd, fs)) || use('2', start, busyEnd)
+                || (fr && fr !== '2' && use(fr, fs, busyEnd));
         }
-        if (cr === '5' || cr === '6') {
-            if (roomId === cr) {
-                return slotStartMs < fs && slotEndMs > start;
-            }
-            if (fr && fr === roomId) {
-                return slotStartMs < busyEnd && slotEndMs > fs;
-            }
-            return false;
-        }
+        return use(cr, start, Math.min(busyEnd, fs)) || (fr !== cr && use(fr, fs, busyEnd));
     }
     const rs = appointmentRoomSplitMs(ev);
     if (rs) {
-        const inFirst = slotStartMs < rs.split && slotEndMs > rs.start;
-        const inRest = slotStartMs < rs.end && slotEndMs > rs.split;
-        if (ev.room === '02D') {
-            if ((roomId === '0' || roomId === '2') && inFirst) return true;
-        } else if (roomId === ev.room && inFirst) {
-            return true;
-        }
-        if (rs.dest === '02D') return (roomId === '0' || roomId === '2') && inRest;
-        if (rs.dest !== 'UNASSIGNED' && roomId === rs.dest && inRest) return true;
-        return false;
+        return use(ev.room, rs.start, rs.split) || use(rs.dest, rs.split, rs.end);
     }
-    if (ev.room === '02D') return roomId === '0' || roomId === '2';
-    return ev.room === roomId;
+    return use(ev.room, start, busyEnd);
+}
+
+/** True if ev occupies physical roomId during [slotStartMs, slotEndMs). */
+function eventUsesPhysicalRoomInSlot(ev, slotStartMs, slotEndMs, roomId) {
+    return Boolean(visitEventPhysicalRoomRanges(ev, (room, start, end) =>
+        room === roomId && slotStartMs < end && slotEndMs > start
+    ));
+}
+
+function calendarRoomOverlapBookingIds(events) {
+    const byRoom = new Map();
+    const conflicts = new Set();
+    for (const ev of events) {
+        visitEventPhysicalRoomRanges(ev, (room, start, end) => {
+            if (!byRoom.has(room)) byRoom.set(room, []);
+            byRoom.get(room).push({ id: ev.booking_id, start, end });
+        });
+    }
+    for (const ranges of byRoom.values()) {
+        ranges.sort((a, b) => a.start - b.start);
+        for (let i = 0; i < ranges.length; i++) {
+            const a = ranges[i];
+            for (let j = i + 1; j < ranges.length && ranges[j].start < a.end - CALENDAR_COLUMN_OVERLAP_MIN_MS; j++) {
+                const b = ranges[j];
+                if (a.id !== b.id && Math.min(a.end, b.end) - b.start > CALENDAR_COLUMN_OVERLAP_MIN_MS) {
+                    conflicts.add(a.id);
+                    conflicts.add(b.id);
+                }
+            }
+        }
+    }
+    return conflicts;
 }
 
 function roomsPhysicallyUsedInSlotForEvents(events, slotStartMs, slotEndMs) {
@@ -3471,13 +3452,24 @@ function durationMinutesFromEventIso(startAt, endAt) {
     return Math.max(0, Math.round((end - start) / 60000));
 }
 
-/**
- * (massage_min, facial_min) before the facial portion starts — mirrors app/room_occupancy.facial_massage_minutes,
- * plus relax-style “w N min massage”, and MoM rule: full-service ≥2hr lumps use the final 60 min as facial (one FS).
- */
+function standardFacialMinutes(service) {
+    const lower = (service || '').toLowerCase();
+    if (lower.includes('custom facial') || lower.includes('facial custom') || lower.includes('定制面部护理')) return 85;
+    if (lower.includes('basic facial') || lower.includes('facial basic') || lower.includes('基础面部护理')) return 55;
+    return null;
+}
+
+/** Massage and facial minutes for a combined service, matching the room occupancy rules. */
 function facialMassageSplitMinutes(service, durationMin, bookingType) {
     const lower = (service || '').toLowerCase();
     const isCouple = String(bookingType || '').toLowerCase() === 'couple';
+    const hasMassage = lower.includes('massage') || lower.includes('按摩');
+    const standard = standardFacialMinutes(service);
+    if (standard != null) {
+        if (!hasMassage && !isCouple) return [0, durationMin];
+        const facialMin = Math.min(durationMin, standard);
+        return [durationMin - facialMin, facialMin];
+    }
 
     const wm = lower.match(/\b(?:w|with)\s+(\d+)\s*min(?:ute)?s?\s+massage\b/i);
     if (wm && (lower.includes('relax') || lower.includes('package') || isCouple)) {
@@ -3485,55 +3477,24 @@ function facialMassageSplitMinutes(service, durationMin, bookingType) {
         return [m, Math.max(0, durationMin - m)];
     }
 
-    const hasMassage = lower.includes('massage');
     const hasFacial = lower.includes('facial');
-    /* e.g. 5:30–7:30 (120m): massage first hour, facial last hour — not custom→85m massage + short facial */
+    // Fallback for combined services that do not identify the facial type.
     if (hasMassage && hasFacial && durationMin >= 120) {
         return [durationMin - 60, 60];
     }
-    if (hasMassage && hasFacial && durationMin > 65) {
-        if (lower.includes('custom facial') || lower.includes('facial custom') || lower.includes('facial package')) {
-            const m = Math.min(85, durationMin);
-            return [m, Math.max(0, durationMin - m)];
-        }
-        if (lower.includes('basic facial') || lower.includes('facial basic')) {
-            const m = Math.min(55, durationMin);
-            return [m, Math.max(0, durationMin - m)];
-        }
+    if (hasMassage && durationMin > 65 && lower.includes('facial package')) {
+        const massageMin = Math.min(85, durationMin);
+        return [massageMin, durationMin - massageMin];
     }
 
     if (
-        (lower.includes('custom facial') || lower.includes('facial custom') || lower.includes('facial package'))
+        lower.includes('facial package')
         && lower.includes('massage')
         && (lower.includes('90 min') || lower.includes('90min') || lower.includes(' 90 '))
     ) {
         return [90, Math.max(0, durationMin - 90)];
     }
     if (lower.includes('60 min') && lower.includes('massage')) {
-        return [60, Math.max(0, durationMin - 60)];
-    }
-    if ((lower.includes('basic facial') || lower.includes('facial basic')) && durationMin <= 65) {
-        if (!lower.includes('massage')) return [0, durationMin];
-        return [30, Math.max(0, durationMin - 30)];
-    }
-    if ((lower.includes('custom facial') || lower.includes('facial custom')) && durationMin >= 75 && durationMin <= 105) {
-        if (durationMin >= 88) return [60, Math.max(0, durationMin - 60)];
-        return [60, Math.max(0, durationMin - 60)];
-    }
-    if (
-        (lower.includes('custom facial') || lower.includes('facial custom'))
-        && lower.includes('massage')
-        && durationMin > 105
-        && (lower.includes('couple') || lower.includes('couples'))
-    ) {
-        return [60, Math.max(0, durationMin - 60)];
-    }
-    if (
-        (lower.includes('basic facial') || lower.includes('facial basic'))
-        && lower.includes('massage')
-        && durationMin > 65
-        && (lower.includes('couple') || lower.includes('couples'))
-    ) {
         return [60, Math.max(0, durationMin - 60)];
     }
     const half = Math.floor(durationMin / 2);
@@ -3555,25 +3516,170 @@ function packageFacialWindow(ev) {
     if (massageMin <= 0 || facialMin <= 0) return null;
     const at = ev.facial_at === 'start' ? 'start' : 'end';
     const frac = facialMin / (massageMin + facialMin);
-    const split = at === 'start' ? start + (end - start) * frac : end - (end - start) * frac;
-    return { at, start, end, split, facialFrac: frac };
+    const savedSplit = new Date(ev.facial_room_split_at || '').getTime();
+    const split = savedSplit > start && savedSplit < end ? savedSplit
+        : at === 'start' ? start + (end - start) * frac : end - (end - start) * frac;
+    return { at, start, end, split, facialFrac: (at === 'start' ? split - start : end - split) / (end - start) };
 }
 
-function facialPortionControlHtml(appointment, therapists, canEdit) {
-    if (!appointment || appointment.is_facial_with_massage !== true) return '';
-    if (serviceLooksLikeFacialOnly(appointment.service || appointment.display_service)) return '';
-    const slice = appointment._roomViewSlice || '';
-    if (slice === 'pkg_massage' || slice === 'couple_massage' || slice === 'couple_facial') return '';
-    const at = appointment.facial_at === 'start' ? 'start' : 'end';
-    const selected = (appointment.facial_specialist || '').trim();
-    const whoLabel = selected ? facialSpecialistListLabel(selected) : 'Same person';
-    return `<span class="appt-face-controls">
-        <span class="appt-face-at-row">
-            <button type="button" class="appt-face-at${at !== 'start' ? ' is-on' : ''}" data-at="end" title="Facial at the end" ${!canEdit ? 'disabled' : ''}>Facial last</button>
-            <button type="button" class="appt-face-at${at === 'start' ? ' is-on' : ''}" data-at="start" title="Facial at the start" ${!canEdit ? 'disabled' : ''}>Facial first</button>
-        </span>
-        <button type="button" class="appt-face-who-btn" ${!canEdit ? 'disabled' : ''} title="Who does the facial. Same person means the masseuse does the facial too.">${escapeHtml(whoLabel)}</button>
-    </span>`;
+function calendarPackageSegments(appointment, timing, slice) {
+    const { at, start, split, end } = timing;
+    const facial = {
+        type: 'facial',
+        start: at === 'start' ? start : split,
+        end: at === 'start' ? split : end,
+        room: appointment.facial_portion_room || appointment.room,
+    };
+    const massage = {
+        type: 'massage',
+        start: at === 'start' ? split : start,
+        end: at === 'start' ? end : split,
+        room: appointment.room,
+    };
+    const segments = at === 'start' ? [facial, massage] : [massage, facial];
+    return segments.filter(({ type }) => !slice || slice === 'pkg_' + type);
+}
+
+function calendarPackageLayoutHtml(appointment, timing, slice, canEdit) {
+    const rows = calendarPackageSegments(appointment, timing, slice).map(({ type, start, end, room }) => {
+        const time = formatTimeRangeSmart(new Date(start), new Date(end)).toLowerCase();
+        const service = type === 'facial' ? uiT('packageLayout.facial', 'Facial') : uiT('packageLayout.massage', 'Massage');
+        const short = type === 'facial' ? uiT('packageLayout.facialShort', 'F') : uiT('packageLayout.massageShort', 'M');
+        return `<span class="appointment-package-segment"><strong>${escapeHtml(time)}</strong> <abbr title="${escapeHtml(service)}">${escapeHtml(short)}</abbr> · ${escapeHtml(formatRoomForPanel(room))}</span>`;
+    }).join('');
+    if (!canEdit) return `<div class="appointment-package-summary">${rows}</div>`;
+    const title = escapeHtml(uiT('packageLayout.open', 'Edit facial and massage'));
+    return `<button type="button" class="appointment-package-summary appointment-package-edit" aria-haspopup="dialog" title="${title}">${rows}</button>`;
+}
+
+function openCalendarPackageLayoutPanel(anchor, appointment, date) {
+    const existing = document.querySelector('.calendar-package-layout-panel');
+    if (existing) {
+        existing.querySelector('select')?.focus();
+        return;
+    }
+    const title = uiT('packageLayout.title', 'Facial / Massage');
+    const panel = document.createElement('section');
+    panel.className = 'calendar-package-layout-panel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', title);
+    const option = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+    const rooms = [...PHYSICAL_ROOM_IDS_CAP, '02D'].map((room) => option(room, formatRoomForPanel(room))).join('');
+    const specialists = [...new Set([...facialSpecialistChoiceNames(), appointment.facial_specialist].filter(Boolean))];
+    panel.innerHTML = `
+        <div class="calendar-package-layout-title">
+            <strong>${escapeHtml(title)} · ${escapeHtml(calendarCustomerHeadlineShort(appointment))}</strong>
+            <button type="button" aria-label="${escapeHtml(uiT('panel.close', 'Close'))}">×</button>
+        </div>
+        <fieldset>
+            <label>${escapeHtml(uiT('packageLayout.order', 'Service order'))}
+                <select name="order">
+                    ${option('end', uiT('packageLayout.massageFirst', 'Massage first'))}
+                    ${option('start', uiT('packageLayout.facialFirst', 'Facial first'))}
+                </select>
+            </label>
+            <label>${escapeHtml(uiT('packageLayout.massageRoom', 'Massage room'))}
+                <select name="massageRoom">${rooms}${option('UNASSIGNED', uiT('calendar.unassigned', 'UNASSIGNED'))}</select>
+            </label>
+            <label>${escapeHtml(uiT('packageLayout.facialRoom', 'Facial room'))}
+                <select name="facialRoom">
+                    ${option('AUTO', uiT('packageLayout.auto', 'Auto'))}
+                    ${option('SAME', uiT('packageLayout.sameRoom', 'Same room'))}
+                    ${rooms}
+                </select>
+            </label>
+            <label>${escapeHtml(uiT('packageLayout.specialist', 'Facial specialist'))}
+                <select name="specialist">
+                    ${option('', uiT('packageLayout.samePerson', 'Same person'))}
+                    ${specialists.map((name) => option(name, facialSpecialistListLabel(name))).join('')}
+                </select>
+            </label>
+        </fieldset>
+        <div class="calendar-package-layout-status" role="status"></div>`;
+    const fields = panel.querySelector('fieldset');
+    const status = panel.querySelector('[role="status"]');
+    const order = panel.querySelector('[name="order"]');
+    const massageRoom = panel.querySelector('[name="massageRoom"]');
+    const facialRoom = panel.querySelector('[name="facialRoom"]');
+    const specialist = panel.querySelector('[name="specialist"]');
+    const initialValues = {
+        order: appointment.facial_at === 'start' ? 'start' : 'end',
+        massageRoom: appointment.room || 'UNASSIGNED',
+        facialRoom: appointment.facial_room_mode === 'auto' ? 'AUTO'
+            : appointment.facial_portion_room || 'SAME',
+        specialist: appointment.facial_specialist || '',
+    };
+    for (const field of fields.querySelectorAll('select')) field.value = initialValues[field.name];
+    const lifecycle = new AbortController();
+    const eventOptions = { signal: lifecycle.signal };
+    const close = (restoreFocus = true) => {
+        if (fields.disabled) return;
+        lifecycle.abort();
+        panel.remove();
+        if (restoreFocus && anchor.isConnected) anchor.focus();
+    };
+    document.body.appendChild(panel);
+    const rect = anchor.getBoundingClientRect();
+    panel.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8)) + 'px';
+    panel.style.top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - panel.offsetHeight - 8)) + 'px';
+    panel.querySelector('button').addEventListener('click', () => close());
+    document.addEventListener('pointerdown', (event) => {
+        if (!panel.contains(event.target) && !anchor.contains(event.target)) close(false);
+    }, eventOptions);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !fields.disabled) {
+            event.preventDefault();
+            close();
+        }
+    }, eventOptions);
+    panel.addEventListener('change', async (event) => {
+        const field = event.target;
+        const previous = initialValues[field.name];
+        if (previous === undefined || previous === field.value || fields.disabled) return;
+        if (document.getElementById('dateInput')?.value !== date) {
+            close(false);
+            return;
+        }
+        const value = field.value;
+        fields.disabled = true;
+        status.textContent = uiT('packageLayout.saving', 'Saving…');
+        try {
+            const body = { booking_id: appointment.booking_id, date };
+            const response = field === massageRoom
+                ? await saveCalendarRoomChoice(appointment.booking_id, date, value, 'pkg_massage')
+                : await fetch(field === specialist ? '/api/booking/facial-specialist' : '/api/booking/facial-layout', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(field === specialist ? { ...body, therapist: value || null }
+                        : { ...body, at: order.value, room: facialRoom.value }),
+                });
+            if (!response.ok) {
+                field.value = previous;
+                if (response.status === 409 || response.status === 499) {
+                    status.textContent = uiT('packageLayout.notSaved', 'Change not saved.');
+                    return;
+                }
+                const error = await response.json().catch(() => ({}));
+                throw new Error(typeof error.detail === 'string' ? error.detail : '');
+            }
+            initialValues[field.name] = value;
+            if (document.getElementById('dateInput')?.value === date) {
+                momDiscardStaleDayLoads();
+                if (field !== massageRoom || !(await tryApplyDayFromRoomMutationResponse(response))) {
+                    await loadDay({ soft: true });
+                }
+            }
+            status.textContent = uiT('packageLayout.saved', 'Saved');
+        } catch (error) {
+            field.value = initialValues[field.name];
+            status.textContent = error.message || uiT('packageLayout.failed', 'Could not save the change.');
+        } finally {
+            fields.disabled = false;
+            if (document.getElementById('dateInput')?.value !== date) close(false);
+            else field.focus();
+        }
+    });
+    order.focus();
 }
 
 function facialSpecialistListLabel(fullName) {
@@ -3610,13 +3716,11 @@ function facialDeskSpecialist(ev) {
     return (ev.facial_specialist || '').trim();
 }
 
-/** Rounded facial minutes for one tip: basic 60, custom 90, luxury facial 30. Massage is the rest of the visit. */
+/** Use the service durations when splitting one tip between providers. */
 function facialApportionMinutes(ev) {
     const svc = `${ev && ev.service || ''} ${ev && ev.display_service || ''}`.toLowerCase();
     const dur = Math.max(0, (ev && getDurationMinutes(ev)) || 0);
-    let facial = 60;
-    if (facialDeskIsLuxury(ev)) facial = 30;
-    else if (svc.includes('custom') && svc.includes('facial')) facial = 90;
+    let facial = facialDeskIsLuxury(ev) ? 30 : (standardFacialMinutes(svc) ?? 60);
     if (dur > 0) facial = Math.min(facial, dur);
     const massage = Math.max(0, dur - facial);
     return { massage, facial, total: massage + facial };
@@ -3673,7 +3777,7 @@ function checkoutTipLinesHtml(ev, tipPh, cashLbl, phone, extras) {
     </div>`;
     if (!st.different) return html;
     const mins = facialApportionMinutes(ev);
-    const title = escapeHtml(`Split one tip by time: ${mins.massage} min massage, ${mins.facial} min facial`);
+    const title = escapeHtml(`Split one tip by time: ${mins.massage}min massage, ${mins.facial}min facial`);
     const faceVal = st.facial === '' || st.facial == null ? '' : st.facial;
     const facialHtml = extras && extras.facialHtml ? extras.facialHtml : '';
     html += `<div class="checkout-tip-line checkout-tip-line--facial${phoneCls}">
@@ -3744,40 +3848,6 @@ function bindFacialDeskSelects(root) {
     });
 }
 
-function closeFacialWhoMenus() {
-    document.querySelectorAll('.appt-face-who-menu').forEach((el) => el.remove());
-}
-
-function packageFacialMarkHtml(appointment, controlHtml) {
-    if (!appointment) return '';
-    const slice = appointment._roomViewSlice || '';
-    if (slice === 'pkg_massage' || slice === 'couple_massage' || slice === 'couple_facial') return '';
-    const spec = (appointment.facial_specialist || '').trim();
-    const masseuse = (appointment.therapist || '').trim();
-    const who = spec && spec.toLowerCase() !== masseuse.toLowerCase()
-        ? facialSpecialistListLabel(spec)
-        : '';
-    const whoHtml = who ? `<span class="appt-face-who">${escapeHtml(who)}</span>` : '';
-    const controls = controlHtml || '';
-    const face = `<span class="appt-face-mark" title="Facial">☺${whoHtml}</span>`;
-    if (slice === 'pkg_facial') {
-        const started = formatTimeCompactUS(appointment.start_at);
-        const stamp = started ? `<span class="appt-face-time-slot"><span class="appt-face-time" title="Facial starts">${escapeHtml(started)}</span></span>` : '';
-        return `<div class="appt-face-split appt-face-split--all">${stamp}<div class="appt-face-band">${face}${controls}</div></div>`;
-    }
-    const win = packageFacialWindow(appointment);
-    if (!win) return '';
-    const otherRoom = (appointment.facial_portion_room || '').trim();
-    if (otherRoom && otherRoom !== appointment.room && otherRoom !== 'UNASSIGNED' && otherRoom !== 'ADDON') return '';
-    const pct = Math.max(8, Math.min(92, Math.round(win.facialFrac * 100)));
-    const stampLabel = formatTimeCompactUS(new Date(win.split));
-    const stampTitle = win.at === 'start' ? 'Other service starts' : 'Facial starts';
-    const stamp = stampLabel
-        ? `<span class="appt-face-time-slot"><span class="appt-face-time" title="${escapeHtml(stampTitle)}">${escapeHtml(stampLabel)}</span></span>`
-        : '';
-    return `<div class="appt-face-split appt-face-split--${win.at}" style="--face-pct:${pct}%">${stamp}<div class="appt-face-band">${face}${controls}</div><div class="appt-face-dash"></div></div>`;
-}
-
 /** True when the booking looks like facial work only (no massage segment in the title) — e.g. Pranali 6–7, Christie 7–8. */
 function serviceLooksLikeFacialOnly(service) {
     const lower = (service || '').toLowerCase().trim();
@@ -3834,17 +3904,10 @@ function eventFacialAppointmentIntervals(ev) {
         return out;
     }
 
-    if (ev.is_facial_with_massage === true) {
-        const durMin = durationMinutesFromEventIso(ev.start_at, ev.end_at);
-        const [massageMin, facialMin] = facialMassageSplitMinutes(ev.service, durMin, ev.type);
-        if (facialMin <= 0) return out;
-        let facialStart = start + massageMin * 60 * 1000;
-        if (ev.facial_segment_start_at) {
-            const seg = new Date(ev.facial_segment_start_at).getTime();
-            if (Number.isFinite(seg)) facialStart = Math.max(start, Math.min(seg, end));
-        }
-        facialStart = Math.max(start, facialStart);
-        if (facialStart < end) out.push({ a: facialStart, b: end, n: 1 });
+    const timing = packageFacialWindow(ev);
+    if (timing) {
+        const segment = calendarPackageSegments(ev, timing, 'pkg_facial')[0];
+        return [{ a: segment.start, b: segment.end, n: 1 }];
     }
 
     if (out.length === 0 && serviceLooksLikeFacialOnly(ev.service)) {
@@ -4174,11 +4237,11 @@ function appendRoomViewSuperheaderRow(grid, columns) {
         else if (CALENDAR_ROOM_GROUP_SINGLE.has(c)) nSingle += 1;
         else if (CALENDAR_ROOM_GROUP_COUPLE.has(c)) nCouple += 1;
     }
-    const firstRoomCol = 5; /* after Staff + Rooms + capacity + Time */
+    const firstRoomCol = 2; // After the left Time column.
     const corner = document.createElement('div');
     corner.className = 'room-superheader-corner';
     corner.setAttribute('aria-hidden', 'true');
-    corner.style.gridColumn = '1 / span 4';
+    corner.style.gridColumn = '1';
     corner.style.gridRow = '1';
     grid.appendChild(corner);
 
@@ -4220,12 +4283,8 @@ function roomKeyToColumnClass(room) {
     return 'room-col-' + String(room);
 }
 const RIGHT_SECTION_KEY = 'mom_right_section_collapsed'; // sessionStorage: '1' = collapsed
-const LEFT_ROOMS_SIDEBAR_KEY = 'mom_calendar_rooms_sidebar_collapsed'; // '1' = collapsed
-const LEFT_CAPACITY_SIDEBAR_KEY = 'mom_calendar_capacity_sidebar_collapsed'; // '1' = collapsed
 /** sessionStorage '1' = 15-minute calendar rows; omitted/other = 30-minute (hour + half-hour only). */
 const CALENDAR_QUARTER_SLOTS_KEY = 'mom_calendar_show_quarter_slots';
-/** Narrow strip width when Rooms / Appointments Available column is collapsed */
-const CALENDAR_SIDEBAR_COLLAPSED_COL_PX = 22;
 function isRightSectionTherapist(name) {
     const s = (name || '').trim().toLowerCase();
     return s.includes('hongxia') || s.includes('hannah') || s.includes('hanna');
@@ -4279,61 +4338,6 @@ function setCalendarZoom(z) {
 }
 function getCalendarSlotHeight() {
     return Math.round(30 * getCalendarZoom());
-}
-
-/** Shrink (or slightly enlarge) appointment card contents so name, service, and chips fit the box height. */
-function fitOneCalendarAppointmentContents(block) {
-    if (!block || !block.classList || block.classList.contains('appointment-block-error')) return;
-    const inner = block.querySelector(':scope > .appointment-block-fit');
-    if (!inner) return;
-    inner.style.transform = 'none';
-    inner.style.width = '';
-    const cs = getComputedStyle(block);
-    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-    const availW = Math.max(8, block.clientWidth - padX);
-    const availH = Math.max(8, block.clientHeight - padY);
-    const needW = inner.scrollWidth;
-    const needH = inner.scrollHeight;
-    if (availW < 4 || availH < 4 || needW < 1 || needH < 1) return;
-    const minS = availH < 36 ? 0.55 : 0.68;
-    let s = 1;
-    if (needH > availH + 1 || needW > availW + 1) {
-        s = Math.min(availW / needW, availH / needH);
-        s = Math.max(minS, s);
-    } else if (availH >= 72 && needH < availH * 0.78) {
-        s = Math.min(1.1, (availH / needH) * 0.9);
-        s = Math.max(1, s);
-    }
-    if (!Number.isFinite(s) || s <= 0) return;
-    if (Math.abs(s - 1) < 0.03) {
-        inner.style.transform = '';
-        inner.style.width = '';
-        return;
-    }
-    inner.style.transformOrigin = 'top left';
-    inner.style.transform = 'scale(' + s + ')';
-    inner.style.width = (100 / s) + '%';
-}
-
-function fitAllCalendarAppointmentContents() {
-    const grid = document.getElementById('calendarGrid');
-    if (!grid) return;
-    grid.querySelectorAll('.appointment-block').forEach(fitOneCalendarAppointmentContents);
-}
-
-let momApptFitResizeT = 0;
-function scheduleFitAllCalendarAppointmentContents() {
-    if (momApptFitResizeT) clearTimeout(momApptFitResizeT);
-    momApptFitResizeT = setTimeout(() => {
-        momApptFitResizeT = 0;
-        fitAllCalendarAppointmentContents();
-    }, 80);
-}
-
-if (typeof window !== 'undefined' && !window.__momApptFitResizeBound) {
-    window.__momApptFitResizeBound = true;
-    window.addEventListener('resize', scheduleFitAllCalendarAppointmentContents);
 }
 
 function updateCalendarZoomUI() {
@@ -4406,7 +4410,7 @@ function momPhoneListRoomTimelineHtml(apt) {
     const colCls = roomKeyToColumnClass(rk);
     const lab = escapeHtml(roomKeyDisplayLabel(rk));
     const rmDisp = escapeHtml(formatRoomForPanel(rk));
-    const title = escapeHtml(`${rmDisp} · ${durMin} min`);
+    const title = escapeHtml(`${rmDisp} · ${durMin}min`);
     let html = `<span class="phone-cal-room-timeline" title="${title}">`;
     for (let i = 0; i < slots; i++) {
         html += `<span class="phone-cal-room-seg rooms-room-slot--avail rooms-room-slot--solo ${colCls}">${lab}</span>`;
@@ -5223,169 +5227,6 @@ function momSaveScratchPadState(patch) {
         const next = Object.assign({}, momScratchPadState(), patch || {});
         localStorage.setItem(MOM_SCRATCH_PAD_KEY, JSON.stringify(next));
     } catch (e) { /* ignore */ }
-}
-
-function initZhTranslateBox() {
-    const btn = document.getElementById('zhTranslateBtn');
-    const box = document.getElementById('zhTranslateBox');
-    const input = document.getElementById('zhTranslateInput');
-    const out = document.getElementById('zhTranslateOut');
-    const closeBtn = document.getElementById('zhTranslateClose');
-    const copyBtn = document.getElementById('zhTranslateCopy');
-    const playBtn = document.getElementById('zhTranslatePlay');
-    if (!btn || !box || !input || !out || btn.dataset.bound) return;
-    btn.dataset.bound = '1';
-    let timer = null;
-    let seq = 0;
-    let speakTo = 'zh';
-
-    function resetPlayBtn() {
-        if (!playBtn) return;
-        playBtn.classList.remove('zh-translate-play--on');
-        playBtn.textContent = '▶';
-        const title = uiT('zhBox.playTitle', 'Play the translation');
-        playBtn.title = title;
-        playBtn.setAttribute('aria-label', title);
-    }
-
-    function stopSpeak() {
-        try {
-            if (window.speechSynthesis) window.speechSynthesis.cancel();
-        } catch (e) { /* ignore */ }
-        resetPlayBtn();
-    }
-
-    function speakTranslation(text, to) {
-        const synth = window.speechSynthesis;
-        if (!synth || !text) return;
-        let started = false;
-        const start = () => {
-            if (started) return;
-            started = true;
-            try { synth.cancel(); } catch (e) { /* ignore */ }
-            const lang = to === 'en' ? 'en-US' : 'zh-CN';
-            const utter = new SpeechSynthesisUtterance(text);
-            utter.lang = lang;
-            const voices = synth.getVoices() || [];
-            const prefix = to === 'en' ? /^en/i : /^zh/i;
-            const voice = voices.find((v) => prefix.test(v.lang)) || null;
-            if (voice) utter.voice = voice;
-            utter.onend = resetPlayBtn;
-            utter.onerror = resetPlayBtn;
-            if (playBtn) {
-                playBtn.classList.add('zh-translate-play--on');
-                playBtn.textContent = '■';
-                const title = uiT('zhBox.stopTitle', 'Stop');
-                playBtn.title = title;
-                playBtn.setAttribute('aria-label', title);
-            }
-            synth.speak(utter);
-        };
-        if ((synth.getVoices() || []).length) start();
-        else {
-            synth.addEventListener('voiceschanged', start, { once: true });
-            try { synth.getVoices(); } catch (e) { /* ignore */ }
-            setTimeout(start, 400);
-        }
-    }
-    try { if (window.speechSynthesis) window.speechSynthesis.getVoices(); } catch (e) { /* ignore */ }
-
-    function place() {
-        const r = btn.getBoundingClientRect();
-        const width = box.offsetWidth || 280;
-        let left = r.right - width;
-        if (left < 8) left = 8;
-        if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - 8 - width);
-        let top = r.bottom + 6;
-        const h = box.offsetHeight || 180;
-        if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
-        box.style.left = Math.round(left) + 'px';
-        box.style.top = Math.round(top) + 'px';
-    }
-
-    function setOut(text, muted) {
-        stopSpeak();
-        out.textContent = text || '';
-        out.classList.toggle('zh-translate-out--muted', !!muted);
-    }
-
-    function run() {
-        const q = String(input.value || '').trim();
-        if (timer) clearTimeout(timer);
-        if (!q) {
-            seq += 1;
-            setOut('', false);
-            return;
-        }
-        const my = ++seq;
-        setOut(uiT('zhBox.working', 'Translating…'), true);
-        timer = setTimeout(async () => {
-            timer = null;
-            try {
-                const res = await fetch('/api/translate-zh?q=' + encodeURIComponent(q));
-                const data = await res.json().catch(() => ({}));
-                if (my !== seq) return;
-                const translated = data && (typeof data.text === 'string' ? data.text : data.zh);
-                if (!res.ok || typeof translated !== 'string') {
-                    setOut(uiT('zhBox.fail', 'Could not translate'), true);
-                    return;
-                }
-                speakTo = data && data.to === 'en' ? 'en' : 'zh';
-                setOut(translated, false);
-            } catch (e) {
-                if (my !== seq) return;
-                setOut(uiT('zhBox.fail', 'Could not translate'), true);
-            }
-        }, 350);
-    }
-
-    function openBox() {
-        box.hidden = false;
-        btn.setAttribute('aria-expanded', 'true');
-        place();
-        input.focus();
-    }
-
-    function closeBox() {
-        stopSpeak();
-        box.hidden = true;
-        btn.setAttribute('aria-expanded', 'false');
-    }
-
-    btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (box.hidden) openBox();
-        else closeBox();
-    });
-    if (closeBtn) closeBtn.addEventListener('click', closeBox);
-    if (playBtn) {
-        playBtn.addEventListener('click', () => {
-            if (playBtn.classList.contains('zh-translate-play--on')) {
-                stopSpeak();
-                return;
-            }
-            const text = (out.textContent || '').trim();
-            if (!text || out.classList.contains('zh-translate-out--muted')) return;
-            speakTranslation(text, speakTo);
-        });
-    }
-    input.addEventListener('input', run);
-    if (copyBtn) {
-        copyBtn.addEventListener('click', async () => {
-            const text = (out.textContent || '').trim();
-            if (!text || out.classList.contains('zh-translate-out--muted')) return;
-            try {
-                await navigator.clipboard.writeText(text);
-                const prev = copyBtn.textContent;
-                copyBtn.textContent = uiT('zhBox.copied', 'Copied');
-                setTimeout(() => { copyBtn.textContent = prev; }, 1200);
-            } catch (e) { /* ignore */ }
-        });
-    }
-    window.addEventListener('resize', () => {
-        if (!box.hidden) place();
-    });
 }
 
 function initScratchStickyPad() {
@@ -7886,7 +7727,6 @@ function downloadTodayAppointmentsCsv() {
 
 function initTodayAppointmentsExport() {
     const openBtn = document.getElementById('todayAppointmentsListBtn');
-    const menuBtn = document.getElementById('todayAppointmentsMenuBtn');
     const modal = document.getElementById('todayAppointmentsModal');
     const backdrop = document.getElementById('todayAppointmentsBackdrop');
     const closeBtn = document.getElementById('todayAppointmentsCloseBtn');
@@ -7895,8 +7735,7 @@ function initTodayAppointmentsExport() {
     const pinInput = document.getElementById('todayAppointmentsPinInput');
     const pinBtn = document.getElementById('todayAppointmentsPinSubmitBtn');
     const pinStatus = document.getElementById('todayAppointmentsPinStatus');
-    const openers = [openBtn, menuBtn].filter(Boolean);
-    if (!openers.length || !modal) return;
+    if (!openBtn || !modal) return;
 
     function applyDaylistPin() {
         if (!pinInput || !pinStatus) return;
@@ -7936,13 +7775,13 @@ function initTodayAppointmentsExport() {
         });
     }
 
-    for (const b of openers) b.addEventListener('click', () => momOpenTodayAppointmentsModal());
+    openBtn.addEventListener('click', () => momOpenTodayAppointmentsModal());
     if (backdrop) backdrop.addEventListener('click', () => momCloseTodayAppointmentsModal());
     if (closeBtn) closeBtn.addEventListener('click', () => momCloseTodayAppointmentsModal());
     if (exportBtn) exportBtn.addEventListener('click', () => downloadTodayAppointmentsCsv());
 }
 
-/** Open daily grid sheet in new tab with current calendar date (called from onclick on Daily grid link). */
+/** Open the Tracking Sheet in a new tab with the selected calendar date. */
 function openDailyGrid(ev) {
     if (ev) ev.preventDefault();
     const dateEl = document.getElementById('dateInput');
@@ -8115,7 +7954,142 @@ function initAvailabilityAuditModal() {
 }
 
 // Set today's date as default (local date so 7pm doesn't flip to next day)
+function renderRoomLockMode() {
+    const button = document.getElementById('roomLockModeBtn');
+    const status = document.getElementById('roomLockModeStatus');
+    if (!button || !status) return;
+    const active = roomLockSelection !== null;
+    const label = active ? 'room.lockModeDone' : 'room.lockModeStart';
+    button.dataset.i18n = label;
+    button.textContent = uiT(label, active ? 'Done' : 'Lock Room');
+    button.setAttribute('aria-pressed', String(active));
+    document.body.classList.toggle('room-lock-selection-active', active);
+    for (const checkbox of document.querySelectorAll('.appointment-room-lock-checkbox')) {
+        checkbox.disabled = pendingRoomLocks.has(checkbox.dataset.bookingId);
+    }
+    status.hidden = !active && roomLockBatchesSaving === 0;
+    status.textContent = active
+        ? uiTParams('room.lockModeStatus', { n: String(roomLockSelection.changes.size) },
+            'Checked = locked · {n} changes · Done to save')
+        : roomLockBatchesSaving ? uiT('room.lockModeSaving', 'Saving room locks…') : '';
+}
+
+function refreshAfterRoomLockBatches() {
+    if (roomLockSelection) return;
+    if (roomLockCardsNeedPaint) {
+        roomLockCardsNeedPaint = false;
+        momPaintCalendarKeepingPlace();
+    }
+    if (roomLockBatchesSaving) return;
+    const date = document.getElementById('dateInput')?.value;
+    if (roomLockDatesToRefresh.delete(date)) void loadDay({ soft: true });
+}
+
+function updateRoomLockCheckbox(appointment, locked) {
+    const selection = roomLockSelection;
+    if (!selection || pendingRoomLocks.has(appointment.booking_id)) return;
+    const { booking_id, room } = appointment;
+    const original = currentData?.events?.find(event => event.booking_id === booking_id)?.room_locked === true;
+    if (locked === original) {
+        selection.changes.delete(booking_id);
+    } else {
+        selection.changes.set(booking_id, { booking_id, room, locked });
+    }
+    for (const checkbox of document.querySelectorAll('.appointment-room-lock-checkbox')) {
+        if (checkbox.dataset.bookingId === booking_id) checkbox.checked = locked;
+    }
+    renderRoomLockMode();
+}
+
+async function saveRoomLockSelection() {
+    const selection = roomLockSelection;
+    if (!selection) return;
+    roomLockSelection = null;
+    const changes = [...selection.changes.values()];
+    if (!changes.length) {
+        renderRoomLockMode();
+        refreshAfterRoomLockBatches();
+        return;
+    }
+    for (const { booking_id, locked } of changes) pendingRoomLocks.set(booking_id, locked);
+    roomLockBatchesSaving++;
+    renderRoomLockMode();
+    try {
+        const response = await fetch('/api/room/locks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ date: selection.date, changes }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || uiT('room.updateFailed', 'Could not update room.'));
+        const saved = result.saved || {};
+        if (Object.values(saved).includes(false)) {
+            roomLockDatesToRefresh.add(selection.date);
+        }
+        if (document.getElementById('dateInput')?.value !== selection.date) return;
+        momDiscardStaleDayLoads();
+        for (const [id, locked] of Object.entries(saved)) {
+            patchEventInCurrentData(id, { room_locked: locked });
+        }
+        if (currentData) {
+            currentData.room_day_layout_frozen = result.day_layout_frozen;
+            syncDayLayoutFreezeCheckbox(currentData);
+        }
+        const rejected = Object.entries(result.rejected || {});
+        if (rejected.length) {
+            showError(rejected.map(([id, message]) => {
+                const customer = currentData?.events?.find(event => event.booking_id === id)?.customer;
+                return `${customer || uiT('word.appointment', 'Appointment')}: ${message}`;
+            }).join(' · '));
+        }
+    } catch (err) {
+        showError(err.message);
+    } finally {
+        roomLockBatchesSaving--;
+        for (const { booking_id } of changes) pendingRoomLocks.delete(booking_id);
+        if (document.getElementById('dateInput')?.value === selection.date) {
+            roomLockCardsNeedPaint = true;
+            for (const checkbox of document.querySelectorAll('.appointment-room-lock-checkbox')) {
+                const id = checkbox.dataset.bookingId;
+                if (!selection.changes.has(id) || roomLockSelection?.changes.has(id)) continue;
+                checkbox.checked = currentData?.events?.find(event => event.booking_id === id)?.room_locked === true;
+            }
+        }
+        renderRoomLockMode();
+        refreshAfterRoomLockBatches();
+    }
+}
+
+function initRoomLockMode() {
+    const button = document.getElementById('roomLockModeBtn');
+    if (!button) return;
+    button.addEventListener('click', () => {
+        if (roomLockSelection) {
+            void saveRoomLockSelection();
+            return;
+        }
+        const date = document.getElementById('dateInput')?.value;
+        if (!date) return;
+        if (currentData) momDiscardStaleDayLoads();
+        roomLockSelection = { date, changes: new Map() };
+        renderRoomLockMode();
+        for (const checkbox of document.querySelectorAll('.appointment-room-lock-checkbox')) {
+            checkbox.checked = currentData?.events?.find(event => event.booking_id === checkbox.dataset.bookingId)?.room_locked === true;
+        }
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !roomLockSelection) return;
+        event.preventDefault();
+        event.stopPropagation();
+        roomLockSelection = null;
+        renderRoomLockMode();
+        refreshAfterRoomLockBatches();
+        button.focus();
+    }, true);
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    initRoomLockMode();
     const today = getTodayLocal();
     const dateInput = document.getElementById('dateInput');
     dateInput.value = today;
@@ -8171,21 +8145,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    const squareOriHintToggle = document.getElementById('squareOriHintToggle');
-    if (squareOriHintToggle && !squareOriHintToggle.dataset.momBound) {
-        squareOriHintToggle.dataset.momBound = '1';
-        function syncSquareOriHintToggleUi() {
-            const on = isSquareOriCalendarHintOn();
-            squareOriHintToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
-        }
-        syncSquareOriHintToggleUi();
-        squareOriHintToggle.addEventListener('click', () => {
-            setSquareOriCalendarHintOn(!isSquareOriCalendarHintOn());
-            syncSquareOriHintToggleUi();
-            if (currentData) renderCalendar(currentData);
-        });
-    }
-
     syncMomPhoneSummariesDetailsLayout();
     let momSummariesLayoutResizeT;
     window.addEventListener('resize', () => {
@@ -8210,59 +8169,23 @@ document.addEventListener('DOMContentLoaded', () => {
             updateDayLayoutFreezeTooltip(null);
         }
         dayLayoutFreezeCb.addEventListener('change', () => void momDayLayoutFreezeCheckboxChange());
-        if (!dayLayoutFreezeCb.dataset.momShiftLockBound) {
-            dayLayoutFreezeCb.dataset.momShiftLockBound = '1';
-            dayLayoutFreezeCb.addEventListener('click', (e) => {
-                if (!e.shiftKey) return;
-                const dateInputEl = document.getElementById('dateInput');
-                const d = dateInputEl && dateInputEl.value;
-                if (!d) {
-                    showError(uiT('error.selectDate', 'Please select a date'));
-                    e.preventDefault();
-                    return;
-                }
-                e.preventDefault();
-                void momOpenDayLayoutLockModal(d);
-            });
-        }
     }
 
-    const lockFromBtn = document.getElementById('dayLayoutLockFromTimeBtn');
-    if (lockFromBtn && !lockFromBtn.dataset.momBound) {
-        lockFromBtn.dataset.momBound = '1';
-        lockFromBtn.addEventListener('click', () => {
-            const dateInputEl = document.getElementById('dateInput');
-            const d = dateInputEl && dateInputEl.value;
-            if (!d) {
-                showError(uiT('error.selectDate', 'Please select a date'));
-                return;
-            }
-            void momOpenDayLayoutLockModal(d);
-        });
-    }
-
-    checkApiStatus();
-    initHeaderToolbarLinksToggle();
-    initLanShareModal();
     initCalendarZoom();
     initPhoneCalendarLayoutToggle();
     initDesktopPhoneListMirrorPanel();
     initScratchStickyPad();
-    initZhTranslateBox();
-    initRoomPhotoImport();
     initDateQuickPickCluster();
     initCalendarStickyToolbarResize();
     initCalendarFullscreenControls();
     momSyncCalendarFullscreenChrome();
     initCalendarScreenshots();
-    initGoogleReviewsImport();
+    initGoogleReviewStars();
     initCheckinCheckoutPanels();
     initDateHoverSummaryTooltip();
     initStaffingControls();
     initTodayAppointmentsExport();
-    initAvailabilityAuditModal();
     initDayLayoutUnlockModal();
-    initDayLayoutLockModal();
     initNewAppointmentsReport();
     loadDay();
     renderCancelledAlerts();
@@ -8271,7 +8194,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Auto-refresh calendar only when viewing today (prior days don't change)
     const AUTO_REFRESH_MS = 60 * 1000; // 60 seconds
     setInterval(() => {
-        if (document.visibilityState !== 'visible') return;
+        if (document.visibilityState !== 'visible' || roomLockSelection || roomLockBatchesSaving) return;
         const dateInput = document.getElementById('dateInput');
         const selectedDate = dateInput?.value;
         if (!selectedDate) return;
@@ -8279,67 +8202,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
         if (selectedDate === todayStr) {
             loadDay();
-            scheduleCheckoutPopupWhenDue();
+            scheduleCheckinCheckoutFollow();
         }
     }, AUTO_REFRESH_MS);
 });
-
-const HEADER_TOOLBAR_LINKS_KEY = 'mom_header_toolbar_links_open';
-
-function refreshHeaderToolbarLinksToggleTitles() {
-    const btn = document.getElementById('headerToolbarLinksToggle');
-    const panel = document.getElementById('headerToolbarLinksPanel');
-    if (!btn || !panel) return;
-    const collapsed = panel.classList.contains('header-toolbar-links-panel--collapsed');
-    const showTitle = uiT('header.toolbarLinksShowTitle', 'Show report links and API status');
-    const hideTitle = uiT('header.toolbarLinksHideTitle', 'Hide report links and API status');
-    btn.title = collapsed ? showTitle : hideTitle;
-    btn.setAttribute('aria-label', collapsed ? showTitle : hideTitle);
-}
-
-function initHeaderToolbarLinksToggle() {
-    const btn = document.getElementById('headerToolbarLinksToggle');
-    const panel = document.getElementById('headerToolbarLinksPanel');
-    const icon = btn && btn.querySelector('.header-toolbar-links-toggle-icon');
-    if (!btn || !panel || !icon) return;
-    if (btn.dataset.toolbarLinksBound) return;
-    btn.dataset.toolbarLinksBound = '1';
-
-    function setToolbarLinksCollapsed(collapsed) {
-        panel.classList.toggle('header-toolbar-links-panel--collapsed', collapsed);
-        btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-        icon.textContent = collapsed ? '▼' : '▲';
-        try {
-            sessionStorage.setItem(HEADER_TOOLBAR_LINKS_KEY, collapsed ? '0' : '1');
-        } catch (e) {}
-        refreshHeaderToolbarLinksToggleTitles();
-    }
-
-    let startCollapsed = false;
-    try {
-        startCollapsed = sessionStorage.getItem(HEADER_TOOLBAR_LINKS_KEY) === '0';
-    } catch (e) {}
-    setToolbarLinksCollapsed(startCollapsed);
-
-    btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const collapsed = panel.classList.contains('header-toolbar-links-panel--collapsed');
-        setToolbarLinksCollapsed(!collapsed);
-    });
-
-    document.addEventListener('click', (e) => {
-        if (panel.classList.contains('header-toolbar-links-panel--collapsed')) return;
-        const wrap = btn.closest('.header-toolbar-links');
-        if (!wrap || wrap.contains(e.target)) return;
-        setToolbarLinksCollapsed(true);
-    });
-
-    document.addEventListener('keydown', (e) => {
-        if (e.key !== 'Escape') return;
-        if (panel.classList.contains('header-toolbar-links-panel--collapsed')) return;
-        setToolbarLinksCollapsed(true);
-    });
-}
 
 /** True when a QR library is loaded (node-qrcode `toDataURL` or davidshim `makeCode`). */
 function momLanShareQrEngineReady() {
@@ -8595,25 +8461,6 @@ function initLanShareModal() {
     });
 }
 
-async function checkApiStatus() {
-    try {
-        const response = await fetch('/api/status');
-        const status = await response.json();
-        const statusEl = document.getElementById('apiStatus');
-        if (!statusEl) return;
-        
-        if (status.using_real_api) {
-            statusEl.textContent = uiT('api.real', '✓ Connected to Real Square API');
-            statusEl.className = 'api-status real-api';
-        } else {
-            statusEl.textContent = uiT('api.mock', '⚠ Using Mock Data (Square API not configured)');
-            statusEl.className = 'api-status mock-data';
-        }
-    } catch (error) {
-        console.error('Error checking API status:', error);
-    }
-}
-
 /** Human-readable label for loading banners (local calendar date). */
 function formatLocalDateLoadingLabel(yyyyMmDd) {
     if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(String(yyyyMmDd))) return String(yyyyMmDd || '');
@@ -8629,7 +8476,7 @@ function formatLocalDateLoadingLabel(yyyyMmDd) {
 function setDateNavBusy(busy) {
     const nav = document.querySelector('.header-date-inline .date-nav');
     if (nav) nav.setAttribute('aria-busy', busy ? 'true' : 'false');
-    ['dateInput', 'dateOpenPickerBtn', 'squareOriHintToggle', 'loadBtn'].forEach((id) => {
+    ['dateInput', 'dateOpenPickerBtn'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.disabled = !!busy;
     });
@@ -8699,7 +8546,8 @@ function updateDayLayoutFreezeTooltip(data) {
             const d = new Date(iso);
             if (Number.isNaN(d.getTime())) throw new Error('bad');
             const dateStr = d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
-            const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+            const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+                .replace(/\s+(AM|PM)$/i, '$1');
             lab.title = uiTParams(
                 'dayLayout.freezeTitleLocked',
                 { date: dateStr, time: timeStr },
@@ -8728,6 +8576,8 @@ function syncDayLayoutFreezeCheckbox(data) {
     const cb = document.getElementById('dayLayoutFreezeCb');
     if (cb) {
         const want = !!(data && data.room_day_layout_frozen);
+        const wrap = document.getElementById('dayLayoutFreezeWrap');
+        if (wrap) wrap.hidden = !want;
         if (cb.checked !== want) {
             cb.dataset.programmatic = '1';
             cb.checked = want;
@@ -8795,13 +8645,10 @@ function momDayLayoutUnlockPopulateWavesSelect(selectEl, waves) {
     }
 }
 
-async function momDayLayoutFreezeCommit(dateStr, freeze, unlockPromotedAtOrAfterIso, lockAppointmentsStartingAtOrAfterIso) {
-    const body = { date: dateStr, freeze };
-    if (!freeze && unlockPromotedAtOrAfterIso) {
+async function momDayLayoutFreezeCommit(dateStr, unlockPromotedAtOrAfterIso) {
+    const body = { date: dateStr, freeze: false };
+    if (unlockPromotedAtOrAfterIso) {
         body.unlock_promoted_at_or_after_iso = unlockPromotedAtOrAfterIso;
-    }
-    if (freeze && lockAppointmentsStartingAtOrAfterIso) {
-        body.lock_appointments_starting_at_or_after_iso = lockAppointmentsStartingAtOrAfterIso;
     }
     const res = await fetch('/api/room/day-layout-freeze', {
         method: 'POST',
@@ -8833,145 +8680,8 @@ async function momDayLayoutFreezeCheckboxChange() {
         showError(uiT('error.selectDate', 'Please select a date'));
         return;
     }
-    if (!cb.checked) {
-        cb.dataset.programmatic = '1';
-        cb.checked = true;
-        delete cb.dataset.programmatic;
-        await momOpenDayLayoutUnlockModal(date);
-        return;
-    }
-    try {
-        await momDayLayoutFreezeCommit(date, true, null, null);
-    } catch (e) {
-        console.error(e);
-        showError(String(e.message || e));
-        cb.dataset.programmatic = '1';
-        cb.checked = false;
-        delete cb.dataset.programmatic;
-    }
-}
-
-function momDayLayoutLockEscapeKey(ev) {
-    if (ev.key === 'Escape') momDayLayoutLockModalClose();
-}
-
-function momDayLayoutLockModalClose() {
-    const modal = document.getElementById('dayLayoutLockModal');
-    if (!modal || modal.style.display === 'none') return;
-    modal.style.display = 'none';
-    modal.setAttribute('aria-hidden', 'true');
-    if (momDayLayoutLockOnEscape) {
-        document.removeEventListener('keydown', momDayLayoutLockOnEscape);
-        momDayLayoutLockOnEscape = null;
-    }
-    momDayLayoutLockPendingDate = '';
-}
-
-function momPad2ForLock(n) {
-    return String(n).padStart(2, '0');
-}
-
-function momYmdLocalForLock(d) {
-    return `${d.getFullYear()}-${momPad2ForLock(d.getMonth() + 1)}-${momPad2ForLock(d.getDate())}`;
-}
-
-function momToDatetimeLocalValueForLock(d) {
-    return `${momYmdLocalForLock(d)}T${momPad2ForLock(d.getHours())}:${momPad2ForLock(d.getMinutes())}`;
-}
-
-function momDefaultLockStartInputValue(dateStr) {
-    const now = new Date();
-    if (dateStr && dateStr === momYmdLocalForLock(now)) {
-        return momToDatetimeLocalValueForLock(now);
-    }
-    return dateStr ? `${dateStr}T12:00` : '';
-}
-
-async function momOpenDayLayoutLockModal(dateStr) {
-    const modal = document.getElementById('dayLayoutLockModal');
-    if (!modal) return;
-    momDayLayoutLockPendingDate = dateStr;
-    const errEl = document.getElementById('dayLayoutLockError');
-    const inp = document.getElementById('dayLayoutLockStartInput');
-    if (errEl) {
-        errEl.hidden = true;
-        errEl.textContent = '';
-    }
-    if (inp) {
-        inp.min = `${dateStr}T00:00`;
-        inp.max = `${dateStr}T23:59`;
-        inp.value = momDefaultLockStartInputValue(dateStr);
-    }
-    modal.style.display = 'flex';
-    modal.removeAttribute('aria-hidden');
-    if (window.MOM_I18N && typeof window.MOM_I18N.applyStaticI18n === 'function') {
-        window.MOM_I18N.applyStaticI18n();
-    }
-    momDayLayoutLockOnEscape = momDayLayoutLockEscapeKey;
-    document.addEventListener('keydown', momDayLayoutLockOnEscape);
-}
-
-function initDayLayoutLockModal() {
-    const modal = document.getElementById('dayLayoutLockModal');
-    if (!modal || modal.dataset.momDayLockInit) return;
-    modal.dataset.momDayLockInit = '1';
-    const backdrop = document.getElementById('dayLayoutLockBackdrop');
-    const closeBtn = document.getElementById('dayLayoutLockCloseBtn');
-    const cancelBtn = document.getElementById('dayLayoutLockCancelBtn');
-    const confirmBtn = document.getElementById('dayLayoutLockConfirmBtn');
-    function close() {
-        momDayLayoutLockModalClose();
-    }
-    if (backdrop) backdrop.addEventListener('click', close);
-    if (closeBtn) closeBtn.addEventListener('click', close);
-    if (cancelBtn) cancelBtn.addEventListener('click', close);
-    if (confirmBtn) {
-        confirmBtn.addEventListener('click', () => {
-            const dateStr = momDayLayoutLockPendingDate;
-            if (!dateStr) return;
-            const inp = document.getElementById('dayLayoutLockStartInput');
-            const errEl = document.getElementById('dayLayoutLockError');
-            const raw = inp && inp.value ? String(inp.value).trim() : '';
-            if (!raw) {
-                if (errEl) {
-                    errEl.textContent = uiT('dayLayout.lockModalNeedTime', 'Choose a date and time on this calendar day.');
-                    errEl.hidden = false;
-                }
-                return;
-            }
-            let iso;
-            try {
-                const d = new Date(raw);
-                if (Number.isNaN(d.getTime())) throw new Error('bad');
-                iso = d.toISOString();
-            } catch (_e) {
-                if (errEl) {
-                    errEl.textContent = uiT('dayLayout.lockModalBadTime', 'Could not read that date and time.');
-                    errEl.hidden = false;
-                }
-                return;
-            }
-            void (async () => {
-                if (errEl) {
-                    errEl.hidden = true;
-                    errEl.textContent = '';
-                }
-                confirmBtn.disabled = true;
-                try {
-                    await momDayLayoutFreezeCommit(dateStr, true, null, iso);
-                    momDayLayoutLockModalClose();
-                } catch (err) {
-                    console.error(err);
-                    if (errEl) {
-                        errEl.textContent = String(err.message || err);
-                        errEl.hidden = false;
-                    }
-                } finally {
-                    confirmBtn.disabled = false;
-                }
-            })();
-        });
-    }
+    cb.checked = true;
+    await momOpenDayLayoutUnlockModal(date);
 }
 
 async function momOpenDayLayoutUnlockModal(dateStr) {
@@ -9144,7 +8854,7 @@ function initDayLayoutUnlockModal() {
                 confirmBtn.disabled = true;
                 if (refreshBtn) refreshBtn.disabled = true;
                 try {
-                    await momDayLayoutFreezeCommit(dateStr, false, unlockIso, null);
+                    await momDayLayoutFreezeCommit(dateStr, unlockIso);
                     momDayLayoutUnlockModalClose();
                 } catch (err) {
                     console.error(err);
@@ -9164,6 +8874,7 @@ function initDayLayoutUnlockModal() {
 /** Apply a day JSON payload to the dashboard (memory, network, or persisted history). */
 function applyDayPayloadToUI(data, requestedDate, dateForMessages, addedCalendarLoading, calendarContainer) {
     momOverlayPendingRooms(data && data.events, momDayApplyAuthoritative);
+    const dayChanged = !currentData || currentData.date !== data.date;
     currentData = data;
     syncDayLayoutFreezeCheckbox(data);
     invalidateMomFacialStaffingSimCache();
@@ -9196,7 +8907,7 @@ function applyDayPayloadToUI(data, requestedDate, dateForMessages, addedCalendar
 
     try { renderNextAvailable(data.next_couple_available, data.next_single_available); } catch (e) { console.warn(e); }
     try { renderCustomerRequestsSummary(data.events, data.therapists); } catch (e) { console.warn(e); }
-    try { renderFacialSummary(data.facial_summary); } catch (e) { console.warn(e); }
+    try { renderFacialSummary(data.facial_summary, data.events); } catch (e) { console.warn(e); }
     try { renderTherapistOrderBar(data.therapists, data.therapist_order, data.date); } catch (e) { console.warn(e); }
     try { renderCalendar(data); } catch (e) { console.warn('renderCalendar failed', e); }
     try { showUnassigned(data.events); } catch (e) { /* ignore */ }
@@ -9205,14 +8916,17 @@ function applyDayPayloadToUI(data, requestedDate, dateForMessages, addedCalendar
     try { updateNoRoomBookingAlert(data); } catch (e) { /* ignore */ }
     try { renderCancelledAlerts(); } catch (e) { /* ignore */ }
     try { renderRescheduleAlerts(); } catch (e) { /* ignore */ }
-    try { updateCheckinCheckoutPanels(); } catch (e) { console.warn(e); }
+    try {
+        if (dayChanged) initializeCheckinCheckoutTimes();
+        else updateCheckinCheckoutPanels();
+    } catch (e) { console.warn(e); }
     finishDayLoadUi(addedCalendarLoading, calendarContainer);
     showCalendar();
     updateUndoRoomButton(dateForMessages);
     requestAnimationFrame(() => {
         requestAnimationFrame(() => updateCurrentTimeLine());
     });
-    scheduleCheckoutPopupWhenDue();
+    scheduleCheckinCheckoutFollow();
 }
 
 /** Rebuild calendar from in-memory day data (no network). Used for sidebar / slot-step toggles. */
@@ -9283,7 +8997,7 @@ async function loadDay(opts) {
     }
 
     const calendarContainer = document.getElementById('calendarContainer');
-    const calendarAlreadyVisible = calendarContainer && calendarContainer.style.display === 'block';
+    const calendarAlreadyVisible = calendarContainer && calendarContainer.style.display !== 'none';
 
     // Today / yesterday: paint from short-lived memory cache first, then hit the network (unless only history skip below).
     if (memOk && useCache && !force && !skipNetwork && mem.at >= momDeskEditAt && loadStillCurrent()) {
@@ -9467,17 +9181,6 @@ async function loadDay(opts) {
     }
 }
 
-function refreshDay() {
-    squareBlockForceNext = true;
-    const inp = document.getElementById('dateInput');
-    const v = inp && inp.value;
-    if (v && isCalendarHistoryDay(v)) {
-        loadDay({ force: false, useCache: true });
-        return;
-    }
-    loadDay({ force: true, useCache: false });
-}
-
 function prefetchDayIntoCache(dateStr) {
     if (!dateStr) return;
     const cached = momDayCache.get(dateStr);
@@ -9509,10 +9212,7 @@ function prefetchDayIntoCache(dateStr) {
 
 async function updateUndoRoomButton(date) {
     const btn = document.getElementById('undoRoomBtn');
-    const menuBtn = document.getElementById('undoRoomMenuBtn');
-    const slimToolbar =
-        momIsPhoneCalendarBreakpoint() && ['list', 'checkout'].includes(momPhoneCalendarLayoutMode());
-    if (!btn && !menuBtn) return;
+    if (!btn) return;
     try {
         const res = await fetch(`/api/room/undo-available?date=${encodeURIComponent(date)}`);
         const text = await res.text();
@@ -9520,12 +9220,9 @@ async function updateUndoRoomButton(date) {
         try {
             data = text ? JSON.parse(text) : {};
         } catch (e) { /* ignore */ }
-        const show = !!data.available;
-        if (btn) btn.style.display = show && !slimToolbar ? 'inline-block' : 'none';
-        if (menuBtn) menuBtn.style.display = show && slimToolbar ? 'block' : 'none';
+        btn.style.display = data.available ? 'inline-block' : 'none';
     } catch (e) {
-        if (btn) btn.style.display = 'none';
-        if (menuBtn) menuBtn.style.display = 'none';
+        btn.style.display = 'none';
     }
 }
 
@@ -9533,9 +9230,7 @@ async function undoRoomChange() {
     const date = document.getElementById('dateInput') && document.getElementById('dateInput').value;
     if (!date) return;
     const btn = document.getElementById('undoRoomBtn');
-    const menuBtn = document.getElementById('undoRoomMenuBtn');
     if (btn) btn.disabled = true;
-    if (menuBtn) menuBtn.disabled = true;
     try {
         const res = await fetch(`/api/room/undo?date=${encodeURIComponent(date)}`, { method: 'POST' });
         if (!res.ok) {
@@ -9547,7 +9242,6 @@ async function undoRoomChange() {
         await loadDay();
     } finally {
         if (btn) btn.disabled = false;
-        if (menuBtn) menuBtn.disabled = false;
     }
 }
 
@@ -9805,6 +9499,23 @@ async function putRoomAssignmentWithConfirm(bookingId, date, room, extra = {}) {
     return res;
 }
 
+async function saveCalendarRoomChoice(bookingId, date, room, slice) {
+    const event = currentData?.events?.find(item => item.booking_id === bookingId);
+    if (slice === 'square_stack_b' || slice === 'room_split_rest') {
+        const isStack = slice === 'square_stack_b';
+        const fields = isStack
+            ? { mode: 'two_rooms', room_2: room }
+            : { last_minutes: event?.room_split_last_minutes, room };
+        return fetch(isStack ? '/api/booking/square-stack' : '/api/booking/room-split', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ booking_id: bookingId, date, ...fields }),
+        });
+    }
+    const facialSlice = ['couple_facial', '02d_facial', 'pkg_facial'].includes(slice);
+    return putRoomAssignmentWithConfirm(bookingId, date, room, facialSlice ? { room_view_slice: slice } : {});
+}
+
 /** Apply a GET-/api/day-shaped object after room mutation (voice-test merge + cache + full UI). */
 function applyDayPayloadFromRoomMutationBody(dayRaw) {
     momDiscardStaleDayLoads();
@@ -9946,7 +9657,7 @@ function hideNoBookingsMessage() {
 }
 
 function showCalendar() {
-    document.getElementById('calendarContainer').style.display = 'block';
+    document.getElementById('calendarContainer').style.display = 'flex';
     updateCalendarZoomUI();
     setTimeout(() => momCalendarStickyToolbarSync(), 0);
 }
@@ -9956,8 +9667,8 @@ function hideCalendar() {
 }
 
 function renderNextAvailable(nextCouple, nextSingle) {
-    const el = document.getElementById('nextAvailable');
-    if (!el) return;
+    // Both next-room results in the day payload search for a 60-minute opening.
+    const duration = formatDurationMinutes(60);
     // Format time on 15-min boundary only (:00, :15, :30, :45) — never :35 etc.
     function formatTime15(d) {
         const date = new Date(d);
@@ -9966,78 +9677,23 @@ function renderNextAvailable(nextCouple, nextSingle) {
         date.setMinutes(q, 0, 0);
         return formatTimeCompactUS(date);
     }
-    const chunks = [];
-    if (nextCouple && nextCouple.time) {
-        const line = uiTParams('next.coupleLine', { time: formatTime15(nextCouple.time), room: roomKeyDisplayLabel(nextCouple.room) },
-            'Next couple room: ' + formatTime15(nextCouple.time) + ' (Rm ' + roomKeyDisplayLabel(nextCouple.room) + ')');
-        chunks.push('<span class="next-available-couple">' + escapeHtml(line) + '</span>');
-    }
-    if (nextSingle && nextSingle.time) {
-        const line = uiTParams('next.singleLine', { time: formatTime15(nextSingle.time), room: roomKeyDisplayLabel(nextSingle.room) },
-            'Next Single Room: ' + formatTime15(nextSingle.time) + ' (Rm ' + roomKeyDisplayLabel(nextSingle.room) + ')');
-        chunks.push('<span class="next-available-single">' + escapeHtml(line) + '</span>');
-    }
-    if (chunks.length) {
-        el.innerHTML = chunks.join('<span class="next-available-sep" aria-hidden="true"> | </span>');
+    const summaries = [
+        { id: 'nextCoupleAvailable', availability: nextCouple, key: 'next.coupleShort', label: 'Couple' },
+        { id: 'nextAvailable', availability: nextSingle, key: 'next.singleShort', label: 'Single' },
+    ];
+    for (const { id, availability, key, label } of summaries) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (!availability?.time) {
+            el.style.display = 'none';
+            continue;
+        }
+        const time = formatTime15(availability.time);
+        const room = roomKeyDisplayLabel(availability.room);
+        el.innerHTML = escapeHtml(uiT(key, label)) + ' · <strong>' + escapeHtml(time) + '</strong> · '
+            + escapeHtml(uiTParams('next.roomShort', { room }, 'Rm ' + room)) + ' · ' + escapeHtml(duration);
         el.style.display = 'block';
-    } else {
-        el.style.display = 'none';
     }
-}
-
-const MOM_CR_COLLAPSED_KEY = 'mom_customer_requests_collapsed';
-
-function isCustomerRequestsCollapsedPreferred() {
-    try {
-        return localStorage.getItem(MOM_CR_COLLAPSED_KEY) === '1';
-    } catch (e) {
-        return false;
-    }
-}
-
-function setCustomerRequestsCollapsedPreferred(collapsed) {
-    try {
-        localStorage.setItem(MOM_CR_COLLAPSED_KEY, collapsed ? '1' : '0');
-    } catch (e) {}
-}
-
-function updateCustomerRequestsToggleUI() {
-    const panel = document.getElementById('customerRequestsPanel');
-    const btn = document.getElementById('customerRequestsToggle');
-    if (!panel || !btn) return;
-    const collapsed = panel.classList.contains('collapsed');
-    btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-    const icon = btn.querySelector('.customer-requests-toggle-icon');
-    if (icon) icon.textContent = collapsed ? '▶' : '▼';
-    const expandT = uiT('customerRequests.expandTitle', 'Show requested therapist list');
-    const collapseT = uiT('customerRequests.collapseTitle', 'Hide requested therapist list');
-    btn.title = collapsed ? expandT : collapseT;
-}
-
-function applyCustomerRequestsCollapsedFromStorage() {
-    const panel = document.getElementById('customerRequestsPanel');
-    if (!panel || panel.style.display === 'none') return;
-    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 768px)').matches) {
-        panel.classList.remove('collapsed');
-    } else if (isCustomerRequestsCollapsedPreferred()) {
-        panel.classList.add('collapsed');
-    } else {
-        panel.classList.remove('collapsed');
-    }
-    updateCustomerRequestsToggleUI();
-}
-
-function initCustomerRequestsPanelToggle() {
-    const btn = document.getElementById('customerRequestsToggle');
-    if (!btn || btn.dataset.momBound) return;
-    btn.dataset.momBound = '1';
-    btn.addEventListener('click', () => {
-        const panel = document.getElementById('customerRequestsPanel');
-        if (!panel) return;
-        panel.classList.toggle('collapsed');
-        setCustomerRequestsCollapsedPreferred(panel.classList.contains('collapsed'));
-        updateCustomerRequestsToggleUI();
-    });
 }
 
 /** Desktop: keep summary strip expanded. Phone: fold closed by default (widen → open; narrow → remove open). */
@@ -10080,24 +9736,6 @@ function therapistTurnOrderShortLabel(fullName, peerNames) {
     if ((dup[firstKey] || 0) <= 1) return fn;
     const li = therapistLastNameInitial(fullName);
     return li ? `${fn} ${li}` : fn;
-}
-
-/** When on, calendar cards show up to 3 letters of Square `original_therapist` first name as a light watermark. */
-const MOM_SQUARE_ORI_CALENDAR_HINT_KEY = 'mom_square_ori_calendar_hint';
-
-function isSquareOriCalendarHintOn() {
-    try {
-        return sessionStorage.getItem(MOM_SQUARE_ORI_CALENDAR_HINT_KEY) === '1';
-    } catch (e) {
-        return false;
-    }
-}
-
-function setSquareOriCalendarHintOn(on) {
-    try {
-        if (on) sessionStorage.setItem(MOM_SQUARE_ORI_CALENDAR_HINT_KEY, '1');
-        else sessionStorage.removeItem(MOM_SQUARE_ORI_CALENDAR_HINT_KEY);
-    } catch (e) { /* ignore */ }
 }
 
 /** Up to 3 letters from Square original therapist first name (lowercase; empty if none). */
@@ -10335,23 +9973,12 @@ function nextRequestedMassageStartMsForRosterAfter(rosterName, events, dateStr, 
     return best;
 }
 
-/**
- * @returns {{ neededSlots: number, latestPoolNeedEndMs: number, poolSlotEndMsList: number[], assignOrder: { fullName: string, assignable: boolean, conflictLabel: string }[], displayNames: { html: string, assignable: boolean }[] }}
- */
-function buildCheckinStaffPoolStripPayload(dateStr, timeStr, items, events, therapists, therapistOrder, massageAvailOrdered, dup, crItems, noteIdx, slotDisplayMapNoPool) {
-    const empty = () => ({
-        neededSlots: 0,
-        latestPoolNeedEndMs: 0,
-        poolSlotEndMsList: [],
-        assignOrder: [],
-        displayNames: [],
-    });
-    if (!dateStr || !timeStr || !items || !items.length) return empty();
+function buildCheckinStaffAssignOrder(dateStr, timeStr, items, events, therapists, therapistOrder, massageAvailOrdered, dup, crItems, noteIdx) {
+    if (!dateStr || !timeStr || !items || !items.length) return [];
     const slotMs = new Date(`${dateStr}T${timeStr}:00`).getTime();
-    if (!Number.isFinite(slotMs)) return empty();
+    if (!Number.isFinite(slotMs)) return [];
     const extra = { noteIdx, checkinBlankNonRequested: true };
     let neededSlots = 0;
-    let latestPoolNeedEndMs = 0;
     const poolSlotEndMsList = [];
     function slotRaw(ev, slot) {
         return slot === 2 ? (ev.therapist_2 || '') : (ev.therapist || '');
@@ -10382,7 +10009,6 @@ function buildCheckinStaffPoolStripPayload(dateStr, timeStr, items, events, ther
         neededSlots += 1;
         const endMs = slotServiceEndMs(ev);
         if (endMs != null) {
-            latestPoolNeedEndMs = Math.max(latestPoolNeedEndMs, endMs);
             poolSlotEndMsList.push(endMs);
         }
     };
@@ -10400,12 +10026,12 @@ function buildCheckinStaffPoolStripPayload(dateStr, timeStr, items, events, ther
         }
     }
     if (!neededSlots) {
-        return { neededSlots: 0, latestPoolNeedEndMs: 0, poolSlotEndMsList: [], assignOrder: [], displayNames: [] };
+        return [];
     }
     const poolFull = buildTherapistPoolByStaffOrder(therapists, therapistOrder);
     const pool = massageStaffPoolInTurnOrder(poolFull, massageAvailOrdered, dup);
     if (!pool.length) {
-        return { neededSlots, latestPoolNeedEndMs, poolSlotEndMsList, assignOrder: [], displayNames: [] };
+        return [];
     }
     const poolIdx = new Map();
     pool.forEach((p, i) => poolIdx.set(String(p).trim().toLowerCase(), i));
@@ -10439,7 +10065,7 @@ function buildCheckinStaffPoolStripPayload(dateStr, timeStr, items, events, ther
         if (!poolSlotEndMsList.length) return true;
         return poolSlotEndMsList.some((endMs) => endMs <= nextMs);
     };
-    const assignOrder = sortedForOpen.map((fullName) => {
+    return sortedForOpen.map((fullName) => {
         const nextMs = nextRequestedMassageStartMsForRosterAfter(fullName, events, dateStr, slotMs, dup, crItems);
         const assignable = rosterFitsSomeOpenPoolSlot(nextMs);
         let conflictLabel = '';
@@ -10449,36 +10075,6 @@ function buildCheckinStaffPoolStripPayload(dateStr, timeStr, items, events, ther
         }
         return { fullName, assignable, conflictLabel };
     });
-    /** Strip: prefer masseuses who can cover at least one open slot (service end ≤ next requested); then grey fill. */
-    const stripChosen = [];
-    const stripSeen = new Set();
-    function pushStrip(fullName, assignable) {
-        const k = String(fullName || '').trim().toLowerCase();
-        if (!k || stripSeen.has(k)) return;
-        stripSeen.add(k);
-        stripChosen.push({ fullName, assignable });
-    }
-    for (const fullName of sortedForOpen) {
-        if (stripChosen.length >= neededSlots) break;
-        const nextMs = nextRequestedMassageStartMsForRosterAfter(fullName, events, dateStr, slotMs, dup, crItems);
-        if (rosterFitsSomeOpenPoolSlot(nextMs)) pushStrip(fullName, true);
-    }
-    for (const fullName of sortedForOpen) {
-        if (stripChosen.length >= neededSlots) break;
-        const nextMs = nextRequestedMassageStartMsForRosterAfter(fullName, events, dateStr, slotMs, dup, crItems);
-        if (rosterFitsSomeOpenPoolSlot(nextMs)) continue;
-        pushStrip(fullName, false);
-    }
-    const peerNames = stripChosen.map((x) => x.fullName);
-    const displayNames = stripChosen.map(({ fullName, assignable }) => {
-        const nextMs = nextRequestedMassageStartMsForRosterAfter(fullName, events, dateStr, slotMs, dup, crItems);
-        const short = escapeHtml(therapistTurnOrderShortLabel(fullName, peerNames));
-        const tlab = nextMs != null ? formatTimeCompactUS(new Date(nextMs)) : '';
-        const suffix = tlab ? ` <span class="checkin-staff-pool-conflict">(${escapeHtml(tlab)})</span>` : '';
-        const cls = assignable ? '' : ' checkin-staff-pool-name--conflict';
-        return { html: `<span class="checkin-staff-pool-name${cls}">${short}${suffix}</span>`, assignable };
-    });
-    return { neededSlots, latestPoolNeedEndMs, poolSlotEndMsList, assignOrder, displayNames };
 }
 
 function collectUsedTherapistsInCheckinList(listEl, therapists, dup) {
@@ -10502,23 +10098,6 @@ function pickNextAssignableFromCheckinStrip(assignOrder, usedLower) {
         return row.fullName;
     }
     return '';
-}
-
-function mountCheckinStaffPoolStrip(payload) {
-    const strip = document.getElementById('checkinStaffPoolStrip');
-    if (!strip) return;
-    const inner = strip.querySelector('.checkin-staff-pool-strip-inner');
-    if (!inner) return;
-    if (!payload || !payload.displayNames || !payload.displayNames.length) {
-        strip.style.display = 'none';
-        inner.innerHTML = '';
-        return;
-    }
-    strip.style.display = '';
-    const label = escapeHtml(uiT('checkin.staffPoolLabel', 'Masseuse Pool:'));
-    inner.innerHTML =
-        '<span class="checkin-staff-pool-label">' + label + '</span> ' +
-        payload.displayNames.map((d) => d.html).join('<span class="checkin-staff-pool-sep"> · </span>');
 }
 
 /** True after client checked in or appointment start time has passed (massage may be in progress). */
@@ -10603,11 +10182,12 @@ function therapistsNameMatchesOriginalRequest(fullName, originalTherapist) {
 }
 
 /** US locale time without space before AM/PM, e.g. 4:30PM. On the hour: 4PM not 4:00PM. Accepts Date or ISO string. */
-function formatTimeCompactUS(isoOrDate) {
+function formatTimeCompactUS(isoOrDate, keepWholeHourMinutes = false) {
     const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
     if (Number.isNaN(d.getTime())) return '';
-    const s = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-    return s.replace(/\s+(AM|PM)/i, '$1').replace(/:00(?=[AP]M)/i, '');
+    const s = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
+        .replace(/\s+(AM|PM)$/i, '$1');
+    return keepWholeHourMinutes ? s : s.replace(/:00(?=[AP]M)/i, '');
 }
 
 /**
@@ -10651,29 +10231,7 @@ function fnv1a32(str) {
 }
 
 /**
- * HSL chip from hash so every name gets a clearly different hue (fixed palette had many near-duplicate blues).
- * Same full name → same colors every day.
- */
-function masseuseChipInlineStyle(fullName) {
-    const key = (fullName || '').trim().toLowerCase();
-    if (!key) {
-        return 'background:linear-gradient(180deg,#f5f5f5 0%,#ececec 100%);border:1px solid #bdbdbd;box-shadow:0 1px 2px rgba(0,0,0,0.05);';
-    }
-    const h = fnv1a32(key);
-    const h2 = fnv1a32(key + '\0chip');
-    const mixed = (h ^ (h >>> 16) ^ (h2 >>> 8)) >>> 0;
-    const hue = mixed % 360;
-    const sat = 40 + (h2 % 16);
-    const satBorder = Math.min(82, sat + 22);
-    const lightTop = 91 + (h2 >>> 8) % 5;
-    const lightBot = lightTop - 2;
-    const borderL = 38 + (h2 >>> 16) % 14;
-    return `background:linear-gradient(180deg,hsl(${hue},${sat}%,${lightTop}%) 0%,hsl(${hue},${sat}%,${lightBot}%) 100%);border:2px solid hsl(${hue},${satBorder}%,${borderL}%);box-shadow:0 1px 2px rgba(0,0,0,0.06);`;
-}
-
-/**
- * Same HSL identity as masseuseChipInlineStyle; minimal padding/border for calendar headline
- * (customer-requested name chip, “By us” 📞 + name chips) so blocks stay compact.
+ * Name-based color and compact borders for the calendar's therapist chips.
  */
 function masseuseChipInlineStyleCalendarName(fullName) {
     const key = (fullName || '').trim().toLowerCase();
@@ -10734,7 +10292,7 @@ function calendarMasseuseChipCustomerRequested(fullName, appointment, therapists
  * Shows: (1) customer booking with a specific requested masseuse (not “any available”), (2) names found in seller / customer / add-on notes.
  */
 function calendarIntentMasseuseStackHtml(appointment, therapists) {
-    if (!appointment) return '';
+    if (!appointment || appointmentNotesRuleOutTherapistRequest(appointment)) return '';
     const dup = buildTherapistFirstNameDuplicates(therapists);
     const noteIdx = buildTherapistFirstNameIndexForNotes(therapists, [appointment]);
     const chipHtmls = [];
@@ -10787,11 +10345,11 @@ function calendarIntentMasseuseStackHtml(appointment, therapists) {
 }
 
 /**
- * Minimal cards: masseuse row under time/Rm — same rules as calendarIntentMasseuseStackHtml (requested therapist
+ * Minimal cards: prioritized masseuse row — same rules as calendarIntentMasseuseStackHtml (requested therapist
  * or note names only), not the assigned SRM from the schedule. No 📞 here (phone is rendered below this stack).
  */
 function calendarMinimalMasseuseStackHtml(appointment, therapists) {
-    if (!appointment) return '';
+    if (!appointment || appointmentNotesRuleOutTherapistRequest(appointment)) return '';
     const dup = buildTherapistFirstNameDuplicates(therapists);
     const noteIdx = buildTherapistFirstNameIndexForNotes(therapists, [appointment]);
     const chipHtmls = [];
@@ -10835,7 +10393,7 @@ function calendarMinimalMasseuseStackHtml(appointment, therapists) {
     }
 
     if (!chipHtmls.length) return '';
-    return `<div class="appointment-calendar-masseuse-stack">${chipHtmls.join('')}</div>`;
+    return `<div class="appointment-calendar-masseuse-stack appointment-priority-requests">${chipHtmls.join('')}</div>`;
 }
 
 /** Min first-name length for matching names inside notes (avoids false positives). */
@@ -10965,10 +10523,21 @@ function noteOrdinaryWordIsMasseuse(text, matchIndex, matched, fnLower, firstNam
     return [leftWord, rightWord].some((w) => w && names.has(w.toLowerCase()));
 }
 
-/** Return full therapist names whose first name appears as a whole word in text. */
+const NOTE_NO_THERAPIST_REQUEST = /不[招找]人/;
+
+function appointmentNotesRuleOutTherapistRequest(appointment) {
+    const notes = normalizeNoteTextForTherapistMatch(
+        [appointment.seller_note, appointment.customer_note, appointment.addon_note].filter(Boolean).join(' ')
+    );
+    return NOTE_NO_THERAPIST_REQUEST.test(notes)
+        || (/\brescheduled\b/i.test(notes) && /\btake[\s-]+turns\b/i.test(notes));
+}
+
+/** Match therapist names in request notes, excluding rescheduling and rotation notes. */
 function matchTherapistFirstNamesInNoteText(text, firstNameIndex) {
     if (!text || typeof text !== 'string' || !firstNameIndex.length) return [];
     const normalizedText = normalizeNoteTextForTherapistMatch(text);
+    if (NOTE_NO_THERAPIST_REQUEST.test(normalizedText) || /\b(?:rescheduled|take[\s-]+turns)\b/i.test(normalizedText)) return [];
     const out = [];
     const seenFull = new Set();
     for (const { full, fnLower } of firstNameIndex) {
@@ -11057,6 +10626,9 @@ function buildCustomerRequestsSummaryFromEvents(events, therapistsList) {
     }
 
     for (const e of events || []) {
+        // The notes can rule out a request even if Square still has the original name.
+        if (appointmentNotesRuleOutTherapistRequest(e)) continue;
+
         const displayEndAt = displayEndAtForCustomerRequestEvent(e);
         const ended = isAppointmentEndedByDisplayEnd(displayEndAt, e.end_at);
         const svc = (e.display_service || e.service || '').trim();
@@ -11064,6 +10636,7 @@ function buildCustomerRequestsSummaryFromEvents(events, therapistsList) {
             booking_id: e.booking_id,
             customer: e.customer || '',
             customer_id: e.customer_id || '',
+            type: e.type,
             service: svc,
             start_at: e.start_at,
             end_at: e.end_at,
@@ -11559,33 +11132,27 @@ function staffingTooltipCustomerRequestedThisRoster(rosterName, ev, dup, crItems
     return false;
 }
 
-/** Columns for requested-masseuse bar (must match CSS breakpoints). */
-function getCustomerRequestCols() {
-    if (typeof window === 'undefined') return 3;
-    const w = window.innerWidth;
-    if (w <= 420) return 1;
-    if (w <= 720) return 2;
-    return 3;
-}
+function customerRequestServiceWindow(item, appointment, duplicateNames) {
+    const specialist = (appointment?.facial_specialist || '').trim();
+    if (!specialist || therapistNamesMatchForCalendar(specialist, appointment.therapist, duplicateNames)) return item;
 
-/**
- * Row-major sort order is Amy, Cassey, Jenny, May, Sophia, Tina.
- * For CSS grid with grid-auto-flow: column, DOM must be column-major so each
- * column stacks top-to-bottom — avoids huge gaps under short cards when one
- * masseuse in the same row is much taller (e.g. Cassey vs Amy).
- */
-function orderTherapistKeysColumnMajor(keys, cols) {
-    if (cols <= 1) return keys.slice();
-    const n = keys.length;
-    const numRows = Math.ceil(n / cols);
-    const out = [];
-    for (let c = 0; c < cols; c++) {
-        for (let r = 0; r < numRows; r++) {
-            const i = r * cols + c;
-            if (i < n) out.push(keys[i]);
-        }
-    }
-    return out;
+    const timing = packageFacialWindow(appointment);
+    if (!timing) return item;
+
+    const requestedSpecialist = therapistNamesMatchForCalendar(item.requested_masseuse, specialist, duplicateNames);
+    if (requestedSpecialist && isSlotTherapistUnset(appointment.therapist)) return item;
+    const service = requestedSpecialist ? 'facial' : 'massage';
+    const segment = calendarPackageSegments(appointment, timing, 'pkg_' + service)[0];
+    const startAt = segment.start === timing.start ? item.start_at : new Date(segment.start).toISOString();
+    const endAt = segment.end === timing.end ? item.end_at : new Date(segment.end).toISOString();
+    const displayEndAt = segment.end === timing.end ? item.display_end_at || endAt : endAt;
+    return {
+        ...item,
+        start_at: startAt,
+        end_at: endAt,
+        display_end_at: displayEndAt,
+        ended: isAppointmentEndedByDisplayEnd(displayEndAt, endAt),
+    };
 }
 
 function renderCustomerRequestsSummary(events, therapistsList) {
@@ -11604,90 +11171,79 @@ function renderCustomerRequestsSummary(events, therapistsList) {
         return;
     }
     const label = uiT('customerRequests.label', 'Requested therapist (by customer):');
-    const inCust = uiT('customerRequests.inCustNotes', '(in cust notes)');
-    const inSeller = uiT('customerRequests.inSellerNotes', '(staff notes)');
-    const byUs = uiT('customerRequests.byUs', '📞');
-    const dupCr = buildTherapistFirstNameDuplicates(therapistsList || []);
-    const { conflictPairKeys, hasConflict } = computeRequestedTherapistOverlapConflictKeys(summary.items, therapistsList, dupCr);
+    const coupleLabel = uiT('customerRequests.couple', 'couple');
+    // The front desk uses one Ruby card for requests recorded under her name variants.
+    const displayRequestName = (name) => therapistFirstNameOnly(name).toLowerCase() === 'ruby' ? 'Ruby' : name;
+    const eventsByBooking = new Map((events || []).map((event) => [event.booking_id, event]));
+    const duplicateNames = buildTherapistFirstNameDuplicates(therapistsList || []);
+    const requestItems = summary.items.map((item) => ({
+        ...customerRequestServiceWindow(item, eventsByBooking.get(item.booking_id), duplicateNames),
+        requested_masseuse: displayRequestName(item.requested_masseuse),
+    }));
+    const namesByKey = new Map();
+    for (const name of [...(therapistsList || []).map(displayRequestName), ...requestItems.map((item) => item.requested_masseuse)]) {
+        const key = name.trim().toLowerCase();
+        if (key && !namesByKey.has(key)) namesByKey.set(key, name);
+    }
+    const fullNameCounts = buildTherapistFirstNameDuplicates(
+        [...namesByKey.keys()].filter((name) => /\s/.test(name))
+    );
+    const roster = [...namesByKey.values()].filter((name) => /\s/.test(name.trim())
+        || fullNameCounts[therapistFirstNameOnly(name).toLowerCase()] !== 1);
+    const dupCr = buildTherapistFirstNameDuplicates(roster);
+    const { conflictPairKeys, hasConflict } = computeRequestedTherapistOverlapConflictKeys(requestItems, roster, dupCr);
 
     const byTherapist = new Map();
-    for (const it of summary.items) {
-        const key = it.requested_masseuse;
+    for (const it of requestItems) {
+        const key = canonicalRequestedMasseuseName(it.requested_masseuse, roster, dupCr);
         if (!byTherapist.has(key)) byTherapist.set(key, []);
-        byTherapist.get(key).push(it);
+        const group = byTherapist.get(key);
+        if (!it.booking_id || !group.some((item) => item.booking_id === it.booking_id)) group.push(it);
     }
     const therapistKeys = [...byTherapist.keys()].sort((a, b) => {
+        const byAppointmentCount = byTherapist.get(b).length - byTherapist.get(a).length;
+        if (byAppointmentCount) return byAppointmentCount;
         const fa = therapistFirstNameOnly(a).toLowerCase();
         const fb = therapistFirstNameOnly(b).toLowerCase();
         if (fa !== fb) return fa.localeCompare(fb);
         return a.localeCompare(b);
     });
-    const cols = getCustomerRequestCols();
-    const keysOrdered = orderTherapistKeysColumnMajor(therapistKeys, cols);
-    const numRows = cols <= 1 ? 1 : Math.ceil(therapistKeys.length / cols);
-    const groupsStyle = cols > 1 ? ' style="--cr-rows: ' + String(numRows) + '"' : '';
-    const groupParts = keysOrdered.map((tKey) => {
+    const groupParts = therapistKeys.map((tKey) => {
         const groupItems = byTherapist.get(tKey);
-        const firstName = escapeHtml(therapistFirstNameOnly(tKey));
-        const chipStyle = masseuseChipInlineStyle(tKey);
-        const canonGroup = canonicalRequestedMasseuseName(tKey, therapistsList, dupCr);
-        const groupHasTimeConflict = groupItems.some((git) => conflictPairKeys.has(`${String(git.booking_id || '')}|${canonGroup}`));
+        const displayName = namesByKey.get(tKey) || groupItems[0].requested_masseuse;
+        const displayLabel = therapistSelectOptionLabel(displayName, dupCr);
+        const firstName = escapeHtml(displayLabel.replace(/^./u, (letter) => letter.toUpperCase()));
+        const groupHasTimeConflict = groupItems.some((git) => conflictPairKeys.has(`${String(git.booking_id || '')}|${tKey}`));
         const finishedT = uiT('customerRequests.finishedTitle', 'Finished — service time ended');
         const currentT = uiT('customerRequests.currentTitle', 'In progress now');
-        const apptParts = groupItems.map(it => {
-            const range = formatTimeRangeSmart(it.start_at, it.display_end_at || it.end_at);
-            const custHtml = it.customer
-                ? '<span class="customer-request-customer">' + escapeHtml(customerShortName(it.customer)) + '</span>' + checkoutGoogleReviewStarsHtml(it)
-                : '';
-            const svc = escapeHtml(uiCatalogLine(it.service || ''));
-            const tags = it.tags instanceof Set ? it.tags : new Set();
-            const suffixBits = [];
-            if (tags.has('in_cust_notes')) suffixBits.push(inCust);
-            if (tags.has('seller_notes')) suffixBits.push(inSeller);
-            if (tags.has('by_us')) suffixBits.push(byUs);
-            const suffix = suffixBits.length ? ' ' + suffixBits.map(s => escapeHtml(s)).join(' ') : '';
+        const apptParts = groupItems.slice().sort((a, b) => new Date(a.start_at) - new Date(b.start_at)).map(it => {
+            const fullRange = formatTimeRangeSmart(it.start_at, it.display_end_at || it.end_at);
+            const range = fullRange.replace(/AM|PM/g, '');
+            const customerLabel = String(it.type || '').toLowerCase() === 'couple'
+                ? coupleLabel : it.customer.trim().split(/\s+/, 1)[0];
             const ended = it.ended === true || isAppointmentEndedByDisplayEnd(it.display_end_at, it.end_at);
             const inProgress = !ended && isCustomerRequestInProgressNow(it);
-            const lineConflict = conflictPairKeys.has(`${String(it.booking_id || '')}|${canonGroup}`);
-            const lineClass = 'customer-request-line'
-                + (ended ? ' customer-request-line--ended' : '')
-                + (inProgress ? ' customer-request-line--current' : '')
-                + (lineConflict ? ' customer-request-line--time-conflict' : '');
-            const titleAttr = ended ? ' title="' + escapeHtml(finishedT) + '"' : (inProgress ? ' title="' + escapeHtml(currentT) + '"' : '');
+            const lineConflict = conflictPairKeys.has(`${String(it.booking_id || '')}|${tKey}`);
+            const lineClass = 'customer-request-line' + (lineConflict ? ' customer-request-line--time-conflict' : '');
+            const title = [fullRange, ended ? finishedT : inProgress ? currentT : ''].filter(Boolean).join(' · ');
             const starHtml = inProgress
-                ? '<span class="customer-request-current-star" role="img" aria-label="' + escapeHtml(currentT) + '">★</span>'
+                ? '&nbsp;<span class="customer-request-current-star" role="img" aria-label="' + escapeHtml(currentT) + '">★</span>'
                 : '';
-            const inner = '<span class="customer-request-time">' + range + '</span>-' + svc + '-' + custHtml + suffix;
-            return '<span class="' + lineClass + '"' + titleAttr + '>' + starHtml + '<span class="customer-request-line-text">' + inner + '</span></span>';
+            const inner = '<span class="customer-request-time">' + escapeHtml(range) + '</span>'
+                + (customerLabel ? ' <span class="customer-request-customer">' + escapeHtml(customerLabel) + '</span>' : '');
+            return '<span class="' + lineClass + '" title="' + escapeHtml(title) + '"><span class="customer-request-line-text">' + inner + starHtml + '</span></span>';
         });
         const groupConflictClass = groupHasTimeConflict ? ' customer-request-group--time-conflict' : '';
-        return '<span class="customer-request-group customer-request-group--masseuse' + groupConflictClass + '" style="' + chipStyle + '">'
-            + '<span class="customer-request-headline"><strong class="customer-request-therapist">' + firstName + '</strong>:</span>'
+        return '<span class="dashboard-summary-card customer-request-group' + groupConflictClass + '">'
+            + '<strong class="dashboard-summary-title">' + firstName + '</strong>'
             + '<span class="customer-request-body">' + apptParts.join('') + '</span>'
             + '</span>';
     });
-    const groupsHtml = '<span class="customer-requests-groups"' + groupsStyle + '>' + groupParts.join(' ') + '</span>';
-    el.innerHTML = '<strong class="customer-requests-title">' + escapeHtml(label) + '</strong> ' + groupsHtml;
+    const groupsHtml = '<span class="customer-requests-groups">' + groupParts.join(' ') + '</span>';
+    el.innerHTML = '<strong id="customerRequestsTitle" class="dashboard-summary-title">' + escapeHtml(label) + '</strong>' + groupsHtml;
     el.style.display = 'block';
     updateTherapistRequestOverlapAlert(hasConflict, dateStr);
-    if (panel) {
-        panel.style.display = '';
-        initCustomerRequestsPanelToggle();
-        applyCustomerRequestsCollapsedFromStorage();
-        updateCustomerRequestsToggleUI();
-    }
-    if (!renderCustomerRequestsSummary._resizeBound && typeof window !== 'undefined') {
-        renderCustomerRequestsSummary._resizeBound = true;
-        let resizeTimer;
-        window.addEventListener('resize', () => {
-            clearTimeout(resizeTimer);
-            resizeTimer = setTimeout(() => {
-                if (currentData && currentData.events && currentData.therapists) {
-                    renderCustomerRequestsSummary(currentData.events, currentData.therapists);
-                }
-            }, 200);
-        });
-    }
+    if (panel) panel.style.display = '';
     if (!renderCustomerRequestsSummary._endedTick && typeof window !== 'undefined') {
         renderCustomerRequestsSummary._endedTick = true;
         setInterval(() => {
@@ -11700,60 +11256,63 @@ function renderCustomerRequestsSummary(events, therapistsList) {
     }
 }
 
-function renderFacialSummary(facialSummary) {
+function facialSummaryDisplayFrames(timeFrames, events) {
+    const frameKey = (start, end, service, customer) => JSON.stringify([start, end, service || '', customer || '']);
+    const bookingsByFrame = new Map();
+    for (const appointment of events || []) {
+        const key = frameKey(appointment.start_at, appointment.end_at, appointment.service, appointment.customer);
+        if (!bookingsByFrame.has(key)) bookingsByFrame.set(key, []);
+        bookingsByFrame.get(key).push(appointment);
+    }
+    return timeFrames.map((frame) => {
+        const key = frameKey(frame.start_at, frame.end_at, frame.label, frame.customer);
+        const appointment = bookingsByFrame.get(key)?.shift();
+        const timing = packageFacialWindow(appointment);
+        if (!timing) return frame;
+        const segment = calendarPackageSegments(appointment, timing, 'pkg_facial')[0];
+        let masseuse = appointment.therapist;
+        if (isSlotTherapistUnset(masseuse) && !customerAnyAvailEffective(appointment)
+            && !appointmentNotesRuleOutTherapistRequest(appointment)) {
+            masseuse = appointment.original_therapist;
+        }
+        return {
+            ...frame,
+            start_at: new Date(segment.start).toISOString(),
+            end_at: new Date(segment.end).toISOString(),
+            withMassage: true,
+            masseuse: isSlotTherapistUnset(masseuse) ? '' : therapistFirstNameOnly(masseuse),
+        };
+    }).sort((a, b) => new Date(a.start_at) - new Date(b.start_at));
+}
+
+function renderFacialSummary(facialSummary, events) {
     const el = document.getElementById('facialSummaryBar');
     if (!el) return;
     if (!facialSummary || !facialSummary.time_frames || facialSummary.time_frames.length === 0) {
         el.style.display = 'none';
         return;
     }
-    const count = facialSummary.count || facialSummary.time_frames.length;
-    function formatRangeCompact(startAt, endAt) {
-        return formatTimeRangeSmart(startAt, endAt);
-    }
-    /** Localize service text for the facial bar, then highlight basic/custom (EN or 中文). */
-    function facialSummaryLabelDisplayHtml(rawLabel) {
-        if (!rawLabel) return '';
-        const localized = uiCatalogLine(String(rawLabel).trim());
-        const escaped = escapeHtml(localized);
-        return escaped
-            .replace(/(基础面部护理|Basic Facial|Facial\s+Basic)/gi, '<span class="facial-type-basic">$1</span>')
-            .replace(/(定制面部护理|Custom Facial|Facial\s+Custom)/gi, '<span class="facial-type-custom">$1</span>');
-    }
-    function facialSummaryCustomerHtml(customer) {
-        if (!customer) return '';
-        return '<em class="facial-summary-customer">' + escapeHtml(customerShortName(customer)) + '</em>';
-    }
     const finishedFacialT = uiT('facial.finishedTitle', 'Finished — facial time ended');
-    function buildTfSegment(tf) {
-        const range = formatRangeCompact(tf.start_at, tf.end_at);
-        const timePart = '<span class="facial-time">' + range + '</span>';
-        const insideParens = [tf.label ? facialSummaryLabelDisplayHtml(tf.label) : '', tf.customer ? facialSummaryCustomerHtml(tf.customer) : ''].filter(Boolean).join('-');
-        const labelPart = insideParens ? ' (' + insideParens + ')' : '';
-        const inner = timePart + labelPart;
+    const parts = facialSummaryDisplayFrames(facialSummary.time_frames, events).map((tf) => {
+        const fullRange = formatTimeRangeSmart(tf.start_at, tf.end_at);
+        const range = fullRange.replace(/AM|PM/g, '');
+        const rawLabel = (tf.label || '').trim();
+        const basic = /\bbasic\b|基础/i.test(rawLabel);
+        const custom = /\bcustom\b|定制/i.test(rawLabel);
+        let label = uiCatalogLine(rawLabel);
+        if (basic || custom) {
+            label = basic ? uiT('facial.shortBasic', 'basic') : uiT('facial.shortCustom', 'custom');
+            if (tf.withMassage || /\bmassage\b|按摩/i.test(rawLabel)) label += ' ' + uiT('facial.withMassage', 'w/ massage');
+        }
+        const customer = (tf.customer || '').trim().split(/\s+/, 1)[0];
+        const serviceHtml = label ? ' ' + escapeHtml(label) : '';
+        const customerLabel = tf.masseuse ? `${customer} (${tf.masseuse})`.trim() : customer;
+        const customerHtml = customerLabel ? ' · ' + escapeHtml(customerLabel) : '';
         const ended = isAppointmentEndedByDisplayEnd(tf.end_at, tf.end_at);
-        const endedClass = ended ? ' facial-summary-segment--ended' : '';
-        const titleAttr = ended ? ' title="' + escapeHtml(finishedFacialT) + '"' : '';
-        return '<span class="facial-summary-segment' + endedClass + '"' + titleAttr + '>' + inner + '</span>';
-    }
-    const parts = facialSummary.time_frames.map(buildTfSegment);
-    const facialsTodayLabel = uiT('facial.today', 'Facials today:');
-    const oneLineLead = uiT('facial.oneLine', '1 facial');
-    const facialEmoji = '<span class="facial-summary-emoji" aria-hidden="true">😊</span> ';
-    let html;
-    if (count === 1 && facialSummary.time_frames[0]) {
-        const tf = facialSummary.time_frames[0];
-        const range = formatRangeCompact(tf.start_at, tf.end_at);
-        const insideParens = [tf.label ? facialSummaryLabelDisplayHtml(tf.label) : '', tf.customer ? facialSummaryCustomerHtml(tf.customer) : ''].filter(Boolean).join('-');
-        const labelPart = insideParens ? ' (' + insideParens + ')' : '';
-        const ended = isAppointmentEndedByDisplayEnd(tf.end_at, tf.end_at);
-        const endedClass = ended ? ' facial-summary-segment--ended' : '';
-        const titleAttr = ended ? ' title="' + escapeHtml(finishedFacialT) + '"' : '';
-        html = '<span class="facial-summary-segment' + endedClass + '"' + titleAttr + '>' + facialEmoji + '<strong>' + escapeHtml(oneLineLead) + ' ' + range + '</strong>' + labelPart + '</span>';
-    } else {
-        html = facialEmoji + '<strong>' + escapeHtml(facialsTodayLabel) + ' ' + count + '</strong> ' + parts.join('; ');
-    }
-    el.innerHTML = html;
+        const title = [fullRange, ended ? finishedFacialT : ''].filter(Boolean).join(' · ');
+        return '<div title="' + escapeHtml(title) + '"><strong>' + escapeHtml(range) + '</strong>' + serviceHtml + customerHtml + '</div>';
+    });
+    el.innerHTML = parts.join('');
     el.style.display = 'block';
     if (!renderFacialSummary._endedTick && typeof window !== 'undefined') {
         renderFacialSummary._endedTick = true;
@@ -11761,7 +11320,7 @@ function renderFacialSummary(facialSummary) {
             const bar = document.getElementById('facialSummaryBar');
             if (!bar || bar.style.display === 'none') return;
             if (currentData && currentData.facial_summary) {
-                renderFacialSummary(currentData.facial_summary);
+                renderFacialSummary(currentData.facial_summary, currentData.events);
             }
         }, 60000);
     }
@@ -12120,10 +11679,10 @@ function formatDurationMinutes(minutes) {
     if (typeof window.MOM_I18N !== 'undefined' && window.MOM_I18N.formatDurationMinutes) {
         return window.MOM_I18N.formatDurationMinutes(minutes);
     }
-    if (minutes < 60) return `${minutes} min`;
+    if (minutes < 60) return `${minutes}min`;
     const h = Math.floor(minutes / 60);
     const m = minutes % 60;
-    return m ? `${h}h ${m}m` : `${h}h`;
+    return m ? `${h}h${m}m` : `${h}h`;
 }
 
 /** Couple massage card: spell out common tiers so line 2 matches Square wording (60/90/120 Minutes). */
@@ -12177,6 +11736,21 @@ function calendarReorderCoupleServiceHeadline(text, durationMinutes) {
         return `${couplesHead}\n${raw}`;
     }
     return raw;
+}
+
+/** The calendar card already shows the booking length beside the service. */
+function calendarCoupleCardServiceHeadline(text) {
+    const duration = String.raw`(?:\d+\s*(?:minutes?|mins?\.?|分钟|分)|\d+\s*h(?:\s*\d+\s*m)?|\d+\s*小时(?:\s*\d+\s*分钟)?)`;
+    const couples = String.raw`(?:\bcouples?\b|情侣|双人按摩)`;
+    const durationLine = new RegExp(`^${duration}$`, 'i');
+    const beforeCouples = new RegExp(`^${duration}\\s*(${couples})`, 'i');
+    const afterCouples = new RegExp(`^(${couples})\\s*${duration}$`, 'i');
+    const lines = (text || '').split(/\n+/).map((line) => line.trim())
+        .filter((line) => line && !durationLine.test(line))
+        .map((line) => line.replace(beforeCouples, '$1').replace(afterCouples, '$1'));
+    const service = lines.join('\n');
+    if (new RegExp(couples, 'i').test(service)) return service;
+    return [uiT('calendar.couplesShort', 'Couples'), service].filter(Boolean).join('\n');
 }
 
 /**
@@ -12544,7 +12118,7 @@ let checkinCheckoutAutoTimer = null;
 /** Arrow and dropdown moves hold the clock so auto-follow does not jump past the checkout just opened. */
 let momCheckinCheckoutManualStepAt = 0;
 
-function scheduleCheckoutPopupWhenDue() {
+function scheduleCheckinCheckoutFollow() {
     if (checkinCheckoutAutoTimer) clearTimeout(checkinCheckoutAutoTimer);
     const dateInput = document.getElementById('dateInput');
     const selectedDate = dateInput?.value;
@@ -12567,35 +12141,12 @@ function scheduleCheckoutPopupWhenDue() {
         }
     });
     if (soonestMin == null) {
-        checkinCheckoutAutoTimer = setTimeout(scheduleCheckoutPopupWhenDue, 60 * 1000);
+        checkinCheckoutAutoTimer = setTimeout(scheduleCheckinCheckoutFollow, 60 * 1000);
         return;
     }
     const showAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Math.floor(soonestMin / 60), soonestMin % 60, 0, 0);
     const triggerMs = Math.max(0, showAt.getTime() - now.getTime());
-    checkinCheckoutAutoTimer = setTimeout(() => {
-        const dateNow = document.getElementById('dateInput')?.value;
-        if (dateNow === getTodayLocal()) {
-            const cin = followingCheckinCheckoutSlotValue('checkin');
-            const cout = followingCheckinCheckoutSlotValue('checkout');
-            const checkinPanel = document.getElementById('checkinPanel');
-            const checkoutPanel = document.getElementById('checkoutPanel');
-            const cinHidden = !checkinPanel || checkinPanel.style.display === 'none';
-            const coutHidden = !checkoutPanel || checkoutPanel.style.display === 'none';
-            if (isCheckinCheckoutTimeSyncOn()) {
-                const slot = syncedCheckinCheckoutFollowValue();
-                if (cinHidden || coutHidden) {
-                    showCheckinPanel(slot);
-                    showCheckoutPanel(slot);
-                }
-            } else {
-                if (coutHidden) showCheckoutPanel(cout);
-                if (cinHidden) showCheckinPanel(cin);
-            }
-            followOpenCheckinCheckoutToNearTime();
-            syncCheckinCheckoutToggleButton();
-        }
-        scheduleCheckoutPopupWhenDue();
-    }, triggerMs);
+    checkinCheckoutAutoTimer = setTimeout(scheduleCheckinCheckoutFollow, triggerMs);
 }
 
 function fillTimeSelect(selectId, currentValue, mode, opts) {
@@ -12635,28 +12186,6 @@ function fillTimeSelect(selectId, currentValue, mode, opts) {
     sel.innerHTML = options.map(o => `<option value="${o.value}" ${o.value === pick ? 'selected' : ''}>${o.label}</option>`).join('');
 }
 
-function showCheckinPanel(timeStr) {
-    const panel = document.getElementById('checkinPanel');
-    if (!panel) return;
-    panel.style.display = 'flex';
-    panel.classList.remove('minimized');
-    fillTimeSelect('checkinTimeSelect', timeStr, 'checkin');
-    updateCheckinPanelTitle();
-    renderCheckinPanelList(timeStr);
-    syncDeskNoteLangToggleButtons();
-}
-
-function showCheckoutPanel(timeStr) {
-    const panel = document.getElementById('checkoutPanel');
-    if (!panel) return;
-    panel.style.display = 'flex';
-    panel.classList.remove('minimized');
-    fillTimeSelect('checkoutTimeSelect', timeStr, 'checkout');
-    updateCheckoutPanelTitle();
-    renderCheckoutPanelList(timeStr);
-    syncDeskNoteLangToggleButtons();
-}
-
 function openNextAvailableModal() {
     const dateStr = document.getElementById('dateInput')?.value;
     const timeStr = document.getElementById('checkinTimeSelect')?.value;
@@ -12689,13 +12218,9 @@ function openNextAvailableModal() {
 
 function formatTimeFromISO(isoStr) {
     if (!isoStr) return '—';
-    const d = new Date(isoStr);
-    const h = d.getHours();
-    const m = d.getMinutes();
-    const ampm = h >= 12 ? 'pm' : 'am';
-    const h12 = h % 12 || 12;
+    const time = formatTimeCompactUS(isoStr, true).toLowerCase();
     const prefix = uiT('next.endsAt', 'Appointment ends at');
-    return `${prefix} ${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+    return time ? `${prefix} ${time}` : '—';
 }
 
 function closeNextAvailableModal() {
@@ -13398,11 +12923,9 @@ function appointmentLateFacts(apt) {
     return { mins, cut, late, end, title, summary, startLbl, cause };
 }
 
-/** "5:00 PM" — minutes always shown so a late start is obvious. */
+/** "5:00PM" — always include the minutes in arrival editors. */
 function lateClockLabel(d) {
-    const dt = d instanceof Date ? d : new Date(d);
-    if (Number.isNaN(dt.getTime())) return '';
-    return dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    return formatTimeCompactUS(d, true);
 }
 
 function lateCardNoteHtml(facts) {
@@ -13419,7 +12942,7 @@ function lateCardNoteHtml(facts) {
     return '<span class="appointment-late-note-line">' + escapeHtml(word + ' ' + startHm + ' ' + endBit) + '</span>';
 }
 
-/** 5-minute started-at choices after the scheduled start, shown as "5:00 PM". */
+/** 5-minute started-at choices after the scheduled start, shown as "5:00PM". */
 function lateStartOptionsHtml(ev, selectedHhmm) {
     const start = new Date(ev.start_at);
     if (Number.isNaN(start.getTime())) return '';
@@ -14004,7 +13527,6 @@ function renderCheckinPanelList(timeStr) {
     if (!items.length) {
         listEl.innerHTML = '<p class="checkin-checkout-empty">' + escapeHtml(uiT('checkin.empty', 'No appointments at this time.')) + '</p>';
         listEl._momCheckinAssignOrder = [];
-        mountCheckinStaffPoolStrip({ displayNames: [] });
         return;
     }
     const isCouple = (ev) => (ev.type || '').toLowerCase() === 'couple';
@@ -14017,11 +13539,9 @@ function renderCheckinPanelList(timeStr) {
     function effDisp(ev, slot) {
         return effectiveCheckinTherapistDisplay(ev, slot, therapists, crItems, dup, slotDisplayMap, items, massageAvailOrdered, effExtra);
     }
-    const poolStripPayload = buildCheckinStaffPoolStripPayload(
-        dateStr, timeStr, items, events, therapists, data?.therapist_order, massageAvailOrdered, dup, crItems, noteIdx, slotDisplayMap
+    listEl._momCheckinAssignOrder = buildCheckinStaffAssignOrder(
+        dateStr, timeStr, items, events, therapists, data?.therapist_order, massageAvailOrdered, dup, crItems, noteIdx
     );
-    listEl._momCheckinAssignOrder = poolStripPayload.assignOrder || [];
-    mountCheckinStaffPoolStrip(poolStripPayload);
     function checkinTherapistSelectRequestedClass(ev, slot) {
         const display = effDisp(ev, slot);
         if (!display || isSlotTherapistUnset(display)) return '';
@@ -14140,10 +13660,6 @@ function renderCheckinPanelList(timeStr) {
         }
         const inTitle = escapeHtml(uiT('checkin.inTitle', 'Checked in'));
         const inLbl = escapeHtml(uiT('checkin.in', 'In'));
-        const lateOn = !!appointmentLateFacts(ev);
-        const earlyOn = !!appointmentEarlyFacts(ev);
-        const lateBox = checkinLateEditorHtml(ev, { hidden: earlyOn });
-        const earlyBox = checkinEarlyEditorHtml(ev, { hidden: lateOn });
         const lateRowCls = appointmentLateFacts(ev) ? ' checkin-row-late' : '';
         const earlyRowCls = appointmentEarlyFacts(ev) ? ' checkin-row-early' : '';
         const ontimeRowCls = (checkedIn && !lateRowCls && !earlyRowCls) ? ' checkin-row-ontime' : '';
@@ -14159,15 +13675,12 @@ function renderCheckinPanelList(timeStr) {
                 </span>
                 <span class="checkin-checkout-row-room">${circledRoomMarkHtml(ev.room)}</span>
                 <span class="checkin-checkout-row-service">${escapeHtml(service)}${bianStoneCheckinHtml}</span>
-                <span class="checkin-checkout-row-length">${duration}</span>
-                <div class="checkin-arrival-row">${lateBox}${earlyBox}</div>
+                ${couple ? '' : `<span class="checkin-checkout-row-length">${duration}</span>`}
             </div>
             ${srmExtrasBlock}
         </div>`;
     }).join('');
     bindDeskNoteQuickButtons(listEl, dateStr, 'checkin');
-    bindLateEditors(listEl, items);
-    bindEarlyEditors(listEl, items);
     bindFacialDeskSelects(listEl);
     listEl.querySelectorAll('.checkin-therapist-select').forEach(sel => {
         const bid = sel.dataset.bookingId;
@@ -14428,6 +13941,9 @@ function momBindCheckoutCoreControls(container) {
             const date = document.getElementById('dateInput')?.value;
             if (!date || !bid) return;
             setCheckoutServicesPaid(date, bid, cb.checked);
+            document.querySelectorAll(`#calendarGrid .appointment-block[data-booking-id="${CSS.escape(bid)}"] .appointment-paid-badge`).forEach((badge) => {
+                badge.hidden = !cb.checked;
+            });
             const row = cb.closest('.checkin-checkout-row, .phone-checkout-card');
             if (row) row.classList.toggle('checkout-row-services-paid', cb.checked);
         });
@@ -14729,7 +14245,7 @@ function renderCheckoutPanelList(timeStr) {
                 </span>
                 <span class="checkin-checkout-row-room">${circledRoomMarkHtml(ev.room)}</span>
                 <span class="checkin-checkout-row-service">${escapeHtml(service)}</span>
-                <span class="checkin-checkout-row-length">${duration}</span>
+                ${couple ? '' : `<span class="checkin-checkout-row-length">${duration}</span>`}
                 ${lateSavedSummaryHtml(ev)}
                 ${earlySavedSummaryHtml(ev)}
             </div>
@@ -14892,130 +14408,29 @@ function getNextCheckinCheckoutTimes() {
     return { nextCheckin, nextCheckout };
 }
 
-function checkinCheckoutPanelsAreOpen() {
-    const checkinPanel = document.getElementById('checkinPanel');
-    const checkoutPanel = document.getElementById('checkoutPanel');
-    const vis = (el) => !!(el && el.style.display && el.style.display !== 'none');
-    return vis(checkinPanel) || vis(checkoutPanel);
-}
-
-function closeCheckinCheckoutPanels() {
-    const checkinPanel = document.getElementById('checkinPanel');
-    const checkoutPanel = document.getElementById('checkoutPanel');
-    if (checkinPanel) checkinPanel.style.display = 'none';
-    if (checkoutPanel) checkoutPanel.style.display = 'none';
-    clearCheckinCheckoutDraftGuards();
-    syncCheckinCheckoutToggleButton();
-}
-
-function syncCheckinCheckoutToggleButton() {
-    const btn = document.getElementById('checkinCheckoutBtn');
-    if (!btn) return;
-    btn.setAttribute('aria-expanded', checkinCheckoutPanelsAreOpen() ? 'true' : 'false');
-}
-
-function resetCheckinCheckoutPanelPositions() {
-    ['checkinPanel', 'checkoutPanel'].forEach((id) => {
-        const el = document.getElementById(id);
-        if (!el) return;
-        el.style.transform = '';
-        el.style.zIndex = '';
-        delete el.dataset.dragTx;
-        delete el.dataset.dragTy;
-    });
-}
-
-/** Drag the yellow header to move a panel; toolbar re-open resets placement. */
-function bindCheckinCheckoutPanelDrag(panel) {
-    if (!panel || panel._momCheckinCheckoutDragBound) return;
-    panel._momCheckinCheckoutDragBound = true;
-    const header = panel.querySelector('.checkin-checkout-header');
-    if (!header) return;
-
-    let dragging = false;
-    let startX = 0;
-    let startY = 0;
-    let baseTx = 0;
-    let baseTy = 0;
-
-    const stopDrag = (e) => {
-        if (!dragging) return;
-        dragging = false;
-        header.classList.remove('checkin-checkout-header--dragging');
-        panel.style.zIndex = '';
-        if (e && typeof e.pointerId === 'number') {
-            try {
-                header.releasePointerCapture(e.pointerId);
-            } catch (_) { /* not captured */ }
-        }
-    };
-
-    header.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        if (e.target.closest('button, select, input, textarea, .checkin-checkout-note-lang-toggle')) return;
-        dragging = true;
-        startX = e.clientX;
-        startY = e.clientY;
-        baseTx = parseFloat(panel.dataset.dragTx || '0', 10) || 0;
-        baseTy = parseFloat(panel.dataset.dragTy || '0', 10) || 0;
-        panel.style.zIndex = '2100';
-        header.classList.add('checkin-checkout-header--dragging');
-        try {
-            header.setPointerCapture(e.pointerId);
-        } catch (_) { /* ignore */ }
-    });
-    header.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
-        const tx = baseTx + (e.clientX - startX);
-        const ty = baseTy + (e.clientY - startY);
-        panel.style.transform = `translate(${tx}px, ${ty}px)`;
-        panel.dataset.dragTx = String(tx);
-        panel.dataset.dragTy = String(ty);
-    });
-    header.addEventListener('pointerup', stopDrag);
-    header.addEventListener('pointercancel', stopDrag);
-}
-
-function openCheckinCheckoutPanels() {
-    resetCheckinCheckoutPanelPositions();
+function initializeCheckinCheckoutTimes() {
     const dateStr = document.getElementById('dateInput')?.value;
-    const today = getTodayLocal();
-    let nextCheckin;
-    let nextCheckout;
-    if (dateStr && dateStr === today) {
-        if (isCheckinCheckoutTimeSyncOn()) {
-            const slot = getLocalNowCheckinCheckoutSlotValue();
-            nextCheckin = slot;
-            nextCheckout = slot;
-        } else {
-            nextCheckin = followingCheckinCheckoutSlotValue('checkin');
-            nextCheckout = followingCheckinCheckoutSlotValue('checkout');
-        }
+    const sync = isCheckinCheckoutTimeSyncOn();
+    const isToday = dateStr === getTodayLocal();
+    const { nextCheckin, nextCheckout } = isToday ? {
+        nextCheckin: sync ? getLocalNowCheckinCheckoutSlotValue() : followingCheckinCheckoutSlotValue('checkin'),
+        nextCheckout: sync ? '' : followingCheckinCheckoutSlotValue('checkout'),
+    } : getNextCheckinCheckoutTimes();
+    const syncedTime = sync && (nextCheckin || nextCheckout);
+    if (syncedTime) {
+        applyCheckinCheckoutSyncedTime(syncedTime);
     } else {
-        ({ nextCheckin, nextCheckout } = getNextCheckinCheckoutTimes());
+        fillTimeSelect('checkinTimeSelect', nextCheckin, 'checkin');
+        fillTimeSelect('checkoutTimeSelect', nextCheckout, 'checkout');
+        renderCheckinPanelList(document.getElementById('checkinTimeSelect')?.value);
+        renderCheckoutPanelList(document.getElementById('checkoutTimeSelect')?.value);
     }
-    if (isCheckinCheckoutTimeSyncOn()) {
-        const slot = nextCheckin || nextCheckout;
-        showCheckinPanel(slot);
-        showCheckoutPanel(slot);
-    } else {
-        showCheckinPanel(nextCheckin);
-        showCheckoutPanel(nextCheckout);
-    }
-    scheduleCheckoutPopupWhenDue();
-    syncCheckinCheckoutToggleButton();
+    updateCheckinPanelTitle();
+    updateCheckoutPanelTitle();
+    syncDeskNoteLangToggleButtons();
 }
 
-/** Toolbar button: open both panels, or close both if either is already open. */
-function toggleCheckinCheckoutPanels() {
-    if (checkinCheckoutPanelsAreOpen()) {
-        closeCheckinCheckoutPanels();
-    } else {
-        openCheckinCheckoutPanels();
-    }
-}
-
-/** True if focus is on an input/select/textarea inside the panel (not chrome buttons like close). Avoids auto-refresh wiping in-progress typing. */
+/** True if a panel field has focus, so auto-refresh preserves in-progress edits. */
 function isEditingInsideCheckinCheckoutPanel(panelEl) {
     if (!panelEl || panelEl.style.display === 'none') return false;
     const ae = document.activeElement;
@@ -15072,8 +14487,6 @@ function initCheckinCheckoutPanels() {
     if (!checkinPanel || !checkoutPanel) return;
 
     bindCheckinCheckoutDraftGuards();
-
-    document.getElementById('checkinCheckoutBtn')?.addEventListener('click', () => toggleCheckinCheckoutPanels());
 
     function stepTime(panelMode, delta) {
         const selectId = panelMode === 'checkin' ? 'checkinTimeSelect' : 'checkoutTimeSelect';
@@ -15161,19 +14574,6 @@ function initCheckinCheckoutPanels() {
     });
     loadCheckinCheckoutTimeSyncPreference();
 
-    checkinPanel.querySelector('.checkin-checkout-close')?.addEventListener('click', () => {
-        checkinPanel.style.display = 'none';
-        syncCheckinCheckoutToggleButton();
-    });
-    checkinPanel.querySelector('.checkin-checkout-minimize')?.addEventListener('click', () => { checkinPanel.classList.toggle('minimized'); });
-    checkoutPanel.querySelector('.checkin-checkout-close')?.addEventListener('click', () => {
-        checkoutPanel.style.display = 'none';
-        syncCheckinCheckoutToggleButton();
-    });
-    checkoutPanel.querySelector('.checkin-checkout-minimize')?.addEventListener('click', () => { checkoutPanel.classList.toggle('minimized'); });
-    bindCheckinCheckoutPanelDrag(checkinPanel);
-    bindCheckinCheckoutPanelDrag(checkoutPanel);
-    syncCheckinCheckoutToggleButton();
     document.querySelectorAll('.checkin-checkout-note-lang-toggle').forEach((toggleRoot) => {
         if (toggleRoot._momDeskLangBound) return;
         toggleRoot._momDeskLangBound = true;
@@ -15291,6 +14691,10 @@ function bindCalendarTimeScanGuides(grid) {
 }
 
 function renderCalendar(data) {
+    if (roomLockSelection && roomLockSelection.date !== document.getElementById('dateInput')?.value) {
+        roomLockSelection = null;
+        renderRoomLockMode();
+    }
     const byRoom = calendarViewMode === 'room';
     const grid = document.getElementById('calendarGrid');
     if (!grid) return;
@@ -15306,15 +14710,14 @@ function renderCalendar(data) {
             applyFacialSpecialistsSelectForCurrentDate();
         }
     } catch (e) { /* ignore */ }
-    let roomsSidebarCollapsed = false;
-    let capacitySidebarCollapsed = false;
     let showQuarterSlots = false;
     try {
-        roomsSidebarCollapsed = sessionStorage.getItem(LEFT_ROOMS_SIDEBAR_KEY) === '1';
-        capacitySidebarCollapsed = sessionStorage.getItem(LEFT_CAPACITY_SIDEBAR_KEY) === '1';
         showQuarterSlots = sessionStorage.getItem(CALENDAR_QUARTER_SLOTS_KEY) === '1';
     } catch (e) {}
     const slotStepMinutes = showQuarterSlots ? TIME_SLOT_MINUTES : 30;
+    const selectedDate = document.getElementById('dateInput')?.value || getTodayLocal();
+    const eventsForCalendar = (data.events || []).filter((event) => event.room !== 'ADDON');
+    const roomOverlapIds = calendarRoomOverlapBookingIds(eventsForCalendar);
 
     let columns = byRoom ? CALENDAR_ROOM_LIST : (data.therapists || []);
     if (byRoom && CALENDAR_02C_CENTER_PREVIEW) columns = columns.filter((r) => r !== '02D');
@@ -15347,15 +14750,6 @@ function renderCalendar(data) {
     grid.style.setProperty('--num-main-therapists', mainColumns.length);
     grid.style.setProperty('--num-right-therapists', rightSectionCollapsed ? 0 : rightColumns.length);
     grid.style.setProperty('--calendar-slot-height', getCalendarSlotHeight() + 'px');
-    const staffColW = CALENDAR_STAFF_COL_PX;
-    const roomsColW = roomsSidebarCollapsed ? CALENDAR_SIDEBAR_COLLAPSED_COL_PX : 120;
-    const capColW = capacitySidebarCollapsed ? CALENDAR_SIDEBAR_COLLAPSED_COL_PX : CALENDAR_CAPACITY_COL_PX;
-    grid.style.setProperty('--calendar-staff-col-width', staffColW + 'px');
-    grid.style.setProperty('--calendar-rooms-col-width', roomsColW + 'px');
-    grid.style.setProperty('--calendar-cap-col-width', capColW + 'px');
-    grid.style.setProperty('--calendar-time-sticky-left', (staffColW + roomsColW + capColW) + 'px');
-    grid.classList.toggle('calendar-rooms-col-collapsed', roomsSidebarCollapsed);
-    grid.classList.toggle('calendar-capacity-col-collapsed', capacitySidebarCollapsed);
     grid.classList.toggle('calendar-no-unassigned-col', byRoom && !showUnassignedColumn);
     grid.dataset.calendarSlotStep = String(slotStepMinutes);
     if (byRoom) {
@@ -15373,10 +14767,6 @@ function renderCalendar(data) {
     }
     const therapistsForWho = data.therapists || [];
 
-    const selectedDate = document.getElementById('dateInput')?.value || getTodayLocal();
-    const eventsForCalendar = (data.events || []).filter(
-        (e) => e.room !== 'ADDON'
-    );
     const timeSlots = generateTimeSlots(selectedDate, slotStepMinutes);
     const nightStartMs = calendarNightStartsAtMs(selectedDate, eventsForCalendar);
     const ALL_PHYSICAL_ROOMS = ['0', '1', '2', '3', '4', '5', '6'];
@@ -15394,39 +14784,6 @@ function renderCalendar(data) {
         return getAvailableRoomsSet(ss, se);
     });
 
-    /**
-     * One tight box per room in a fixed grid; vertical merge per room when free consecutive slots (breaks at hour line).
-     */
-    function buildRoomsAvailGridHtml(slotIndex, availSet) {
-        const n = availSets.length;
-        const ts = timeSlots[slotIndex];
-        const isHourLine = slotStepMinutes === 30 ? ts.getMinutes() === 30 : ts.getMinutes() === 45;
-        const prevRowWasHourLine = slotIndex > 0 && (
-            slotStepMinutes === 30
-                ? timeSlots[slotIndex - 1].getMinutes() === 30
-                : timeSlots[slotIndex - 1].getMinutes() === 45
-        );
-        if (!availSet.size) {
-            return `<span class="rooms-avail-none-msg" title="${escapeHtml(uiT('calendar.noRoomsFree', 'No rooms free'))}">—</span>`;
-        }
-        return ROOMS_AVAILABLE_COL_ORDER.map((roomKey) => {
-            const colCls = roomKeyToColumnClass(roomKey);
-            const prevSet = slotIndex > 0 ? availSets[slotIndex - 1] : null;
-            const nextSet = slotIndex < n - 1 ? availSets[slotIndex + 1] : null;
-            /* Unavailable: blank cell (no ×) — keeps 8-column alignment */
-            if (!availSet.has(roomKey)) {
-                return `<span class="rooms-room-slot rooms-room-slot--empty" data-room="${escapeHtml(roomKey)}" aria-hidden="true"></span>`;
-            }
-            const runPrev = !!(prevSet && prevSet.has(roomKey) && !prevRowWasHourLine);
-            const runNext = !!(nextSet && nextSet.has(roomKey) && !isHourLine);
-            let runClass = 'rooms-room-slot--solo';
-            if (runPrev && runNext) runClass = 'rooms-room-slot--run-mid';
-            else if (!runPrev && runNext) runClass = 'rooms-room-slot--run-start';
-            else if (runPrev && !runNext) runClass = 'rooms-room-slot--run-end';
-            return `<span class="rooms-room-slot rooms-room-slot--avail ${runClass} ${colCls}" data-room="${escapeHtml(roomKey)}">${escapeHtml(roomKeyDisplayLabel(roomKey))}</span>`;
-        }).join('');
-    }
-
     if (byRoom) {
         appendRoomViewSuperheaderRow(grid, columns);
     }
@@ -15434,91 +14791,19 @@ function renderCalendar(data) {
     /** Room view has a superheader row 1; masseuse view headers sit on row 1. Explicit rows avoid grid auto-placement mixing header/body rows. */
     const calendarHeaderRow = byRoom ? '2' : '1';
 
-    // Headers: Staff (busy/avail) | Rooms available | Appointments Available | Time | …
-    const staffHeader = document.createElement('div');
-    staffHeader.className = 'staff-col-header';
-    staffHeader.style.gridRow = calendarHeaderRow;
-    const stTitle = escapeHtml(uiT('calendar.staffColTitle', 'Masseuses'));
-    const stB = escapeHtml(uiT('calendar.staffBusyShort', 'Busy'));
-    const stA = escapeHtml(uiT('calendar.staffAvailShort', 'Avail'));
-    staffHeader.innerHTML =
-        '<div class="staff-col-header-inner">' +
-        `<div class="staff-col-header-title">${stTitle}</div>` +
-        `<div class="staff-col-header-sub"><span class="staff-col-b" title="${stB}">B</span><span class="staff-col-header-sep">/</span><span class="staff-col-a" title="${stA}">A</span></div>` +
-        '</div>';
-    grid.appendChild(staffHeader);
-
-    const roomsHeaderRmPrefix = uiT('calendar.rm', 'Rm');
-    const roomsToggleTitle = roomsSidebarCollapsed
-        ? uiT('calendar.expandRoomsSidebar', 'Show Rooms available column')
-        : uiT('calendar.collapseRoomsSidebar', 'Hide Rooms available column');
-    const roomsHeader = document.createElement('div');
-    roomsHeader.className = 'rooms-header';
-    roomsHeader.style.gridRow = calendarHeaderRow;
-    roomsHeader.innerHTML = `
-        <button type="button" class="calendar-sidebar-toggle calendar-sidebar-toggle--rooms" aria-expanded="${!roomsSidebarCollapsed}" title="${escapeHtml(roomsToggleTitle)}">${roomsSidebarCollapsed ? '&#9654;' : '&#9664;'}</button>
-        <div class="rooms-header-body">
-        <div class="rooms-header-title">${escapeHtml(uiT('calendar.roomsAvailable', 'Rooms'))}</div>
-        <div class="rooms-header-cols" aria-hidden="true">${ROOMS_AVAILABLE_COL_ORDER.map((k) => {
-        const disp = roomKeyDisplayLabel(k);
-        return `<span class="rooms-room-col-head ${roomKeyToColumnClass(k)}" data-room="${escapeHtml(k)}" title="${escapeHtml(roomsHeaderRmPrefix)} ${escapeHtml(disp)}">${escapeHtml(disp)}</span>`;
-    }).join('')}</div>
-        </div>
-    `;
-    const roomsToggleBtn = roomsHeader.querySelector('.calendar-sidebar-toggle--rooms');
-    if (roomsToggleBtn) {
-        roomsToggleBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            try {
-                sessionStorage.setItem(LEFT_ROOMS_SIDEBAR_KEY, roomsSidebarCollapsed ? '0' : '1');
-            } catch (err) {}
-            refreshCalendarFromCachedDayData();
-        });
-    }
-    grid.appendChild(roomsHeader);
-    const capacityHeader = document.createElement('div');
-    capacityHeader.className = 'capacity-header';
-    capacityHeader.style.gridRow = calendarHeaderRow;
-    const capThBeds = escapeHtml(uiT('calendar.capacityBedsHint', 'Beds'));
-    const capThFacial = escapeHtml(uiT('calendar.capacityFacialHint', 'Facial'));
-    const capThMin = escapeHtml(uiT('calendar.apptCapMinShort', 'Min'));
-    const capThS = escapeHtml(uiT('calendar.apptCapSingle', 'Single'));
-    const capThC = escapeHtml(uiT('calendar.apptCapCouple', 'Couple'));
-    const capToggleTitle = capacitySidebarCollapsed
-        ? uiT('calendar.expandCapacitySidebar', 'Show Appointments Available column')
-        : uiT('calendar.collapseCapacitySidebar', 'Hide Appointments Available column');
     const slotStepToggleLabel = showQuarterSlots
         ? uiT('calendar.slotStepQuartersOff', '½ hr rows')
-        : uiT('calendar.slotStepQuartersOn', '15 min rows');
+        : uiT('calendar.slotStepQuartersOn', '15min rows');
     const slotStepToggleTitle = uiT(
         'calendar.slotStepToggleTitle',
         'Calendar grid: show every 15 minutes, or only each half hour (less busy).'
     );
-    capacityHeader.innerHTML = `
-        <button type="button" class="calendar-sidebar-toggle calendar-sidebar-toggle--capacity" aria-expanded="${!capacitySidebarCollapsed}" title="${escapeHtml(capToggleTitle)}">${capacitySidebarCollapsed ? '&#9654;' : '&#9664;'}</button>
-        <div class="capacity-header-main">
-        <div class="capacity-header-title-row">
-        <div class="capacity-header-title">${escapeHtml(uiT('calendar.capacityColTitle', 'Appointments Available'))}</div>
-        <button type="button" class="capacity-slot-step-toggle" aria-pressed="${showQuarterSlots}" title="${escapeHtml(slotStepToggleTitle)}">${escapeHtml(slotStepToggleLabel)}</button>
-        </div>
-        <table class="capacity-appt-table capacity-appt-table--head" aria-hidden="true"><colgroup><col class="capacity-col-beds"><col class="capacity-col-min"><col class="capacity-col-s"><col class="capacity-col-c"><col class="capacity-col-f"></colgroup><thead><tr><th scope="col">${capThBeds}</th><th scope="col">${capThMin}</th><th scope="col">${capThS}</th><th scope="col">${capThC}</th><th scope="col">${capThFacial}</th></tr></thead></table>
-        </div>
-    `;
-    const capToggleBtn = capacityHeader.querySelector('.calendar-sidebar-toggle--capacity');
-    if (capToggleBtn) {
-        capToggleBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            try {
-                sessionStorage.setItem(LEFT_CAPACITY_SIDEBAR_KEY, capacitySidebarCollapsed ? '0' : '1');
-            } catch (err) {}
-            refreshCalendarFromCachedDayData();
-        });
-    }
-    const slotStepToggleBtn = capacityHeader.querySelector('.capacity-slot-step-toggle');
+    const slotStepToggleBtn = document.getElementById('calendarSlotStepToggle');
     if (slotStepToggleBtn) {
-        slotStepToggleBtn.addEventListener('click', (e) => {
+        slotStepToggleBtn.textContent = slotStepToggleLabel;
+        slotStepToggleBtn.title = slotStepToggleTitle;
+        slotStepToggleBtn.setAttribute('aria-pressed', String(showQuarterSlots));
+        slotStepToggleBtn.onclick = (e) => {
             e.preventDefault();
             e.stopPropagation();
             try {
@@ -15526,9 +14811,8 @@ function renderCalendar(data) {
                 else sessionStorage.setItem(CALENDAR_QUARTER_SLOTS_KEY, '1');
             } catch (err) {}
             refreshCalendarFromCachedDayData();
-        });
+        };
     }
-    grid.appendChild(capacityHeader);
     const headerRow = document.createElement('div');
     headerRow.className = 'time-header';
     headerRow.style.gridRow = calendarHeaderRow;
@@ -15647,9 +14931,6 @@ function renderCalendar(data) {
         });
     }
 
-    const date = document.getElementById('dateInput') && document.getElementById('dateInput').value;
-    const therapistDupFirstForCapacity = buildTherapistFirstNameDuplicates(data.therapists || []);
-
     timeSlots.forEach((timeSlot, slotIndex) => {
         const slotStart = timeSlot.getTime();
         const slotEnd = slotStart + slotStepMinutes * 60 * 1000;
@@ -15665,50 +14946,7 @@ function renderCalendar(data) {
         const busyStaff = peakMassageStaffSlotsInWindow(eventsForCalendar, slotStart, slotEnd);
         const availStaff = Math.max(0, plannedStaff - busyStaff);
         const noMassageStaffAvail = availStaff === 0;
-        const staffCell = document.createElement('div');
-        staffCell.className =
-            'staff-col-cell' +
-            (isHourLine ? ' grid-hour-line' : '') +
-            officialHrs +
-            (isLastSlot ? ' staff-col-cell--zone-bottom' : '') +
-            (noMassageStaffAvail ? ' staff-col-cell--no-staff-avail' : '');
-        staffCell.dataset.slotIndex = String(slotIndex);
-        staffCell.innerHTML =
-            '<div class="staff-col-cell-inner" title="' +
-            escapeHtml(
-                uiTParams(
-                    'calendar.staffCellTitle',
-                    { busy: String(busyStaff), avail: String(availStaff), planned: String(plannedStaff) },
-                    `${busyStaff} busy · ${availStaff} available (of ${plannedStaff} today)`
-                )
-            ) +
-            '"><span class="staff-col-b">' +
-            busyStaff +
-            '</span><span class="staff-col-sep">/</span><span class="staff-col-a">' +
-            availStaff +
-            '</span></div>';
-        grid.appendChild(staffCell);
-
-        const roomsCell = document.createElement('div');
-        roomsCell.className = 'rooms-cell' + (isHourLine ? ' grid-hour-line' : '') + officialHrs + (isLastSlot ? ' rooms-cell--zone-bottom' : '');
-        roomsCell.dataset.slotIndex = String(slotIndex);
-        roomsCell.innerHTML = curSet.size
-            ? '<div class="rooms-avail-grid">' + buildRoomsAvailGridHtml(slotIndex, curSet) + '</div>'
-            : '<div class="rooms-avail-grid rooms-avail-grid--none">' + buildRoomsAvailGridHtml(slotIndex, curSet) + '</div>';
-        grid.appendChild(roomsCell);
-        const capacityCell = document.createElement('div');
         const minutes = timeSlot.getMinutes();
-        const capacityQuarterClass = slotStepMinutes === 15 && (minutes === 15 || minutes === 45) ? ' capacity-cell--quarter-slot' : '';
-        capacityCell.className = 'capacity-cell' + (isHourLine ? ' grid-hour-line' : '') + officialHrs + capacityQuarterClass + (isLastSlot ? ' capacity-cell--zone-bottom' : '');
-        capacityCell.dataset.slotIndex = String(slotIndex);
-        capacityCell.innerHTML = calendarCapacityCellHtml(
-            slotStart,
-            eventsForCalendar,
-            slotStepMinutes,
-            date,
-            therapistDupFirstForCapacity,
-        );
-        grid.appendChild(capacityCell);
         const timeLabel = document.createElement('div');
         let timeSlotClasses = 'time-slot' + (isHourLine ? ' grid-hour-line' : '') + officialHrs;
         if (calendarSlotNoNewApptAvailability(slotStart, eventsForCalendar)) {
@@ -15794,7 +15032,7 @@ function renderCalendar(data) {
                     const lk = calendarAppointmentOverlapLayoutKey(appointment);
                     const position = positions[lk] || positions[appointment.booking_id] || { left: 0, width: 100 };
                     try {
-                        const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, position, byRoom, colKey, slotStepMinutes);
+                        const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, position, byRoom, colKey, slotStepMinutes, roomOverlapIds.has(appointment.booking_id));
                     cell.appendChild(block);
                     } catch (err) {
                         console.error('Error rendering appointment block', appointment?.booking_id, err);
@@ -15810,7 +15048,7 @@ function renderCalendar(data) {
                     const eventStart = new Date(appointment.start_at).getTime();
                     if (!(eventStart >= slotStart && eventStart < slotEnd)) return;
                     try {
-                        const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, { left: 0, width: 100 }, byRoom, '02D', slotStepMinutes);
+                        const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, { left: 0, width: 100 }, byRoom, '02D', slotStepMinutes, roomOverlapIds.has(appointment.booking_id));
                         block.classList.add('appointment-block--02c-bridge');
                         cell.appendChild(block);
                     } catch (err) {
@@ -15839,7 +15077,7 @@ function renderCalendar(data) {
                     const roomSplitRest = payload.room_view_slice === 'room_split_rest';
                     const squareStackSecond = payload.room_view_slice === 'square_stack_b';
                     const ev = (currentData && currentData.events) ? currentData.events.find(x => x.booking_id === payload.booking_id) : null;
-                    if (!facialSlice && !roomSplitRest && ev && ev.room === targetRoom) return;
+                    if (!facialSlice && !roomSplitRest && !squareStackSecond && ev && ev.room === targetRoom) return;
                     if (facialSlice && ev) {
                         const fr = (ev.facial_portion_room || '').trim();
                         const effectiveFacial = fr || (ev.room === '02D' ? '2' : 'UNASSIGNED');
@@ -15851,40 +15089,7 @@ function renderCalendar(data) {
                     }
                     if (squareStackSecond && ev && String(ev.square_stack_room_2 || '') === targetRoom) return;
                     try {
-                        if (squareStackSecond) {
-                            if (ev) {
-                                ev.square_stack_mode = 'two_rooms';
-                                ev.square_stack_room_2 = targetRoom;
-                                momDiscardStaleDayLoads();
-                                momPaintCalendarKeepingPlace();
-                            }
-                            const res = await fetch('/api/booking/square-stack', {
-                                method: 'PUT',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    booking_id: payload.booking_id,
-                                    date: payload.date,
-                                    mode: 'two_rooms',
-                                    room_2: targetRoom,
-                                }),
-                            });
-                            if (res.ok) loadDay({ soft: true });
-                            return;
-                        }
-                        const res = roomSplitRest
-                            ? await fetch('/api/booking/room-split', {
-                                method: 'PUT',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    booking_id: payload.booking_id,
-                                    date: payload.date,
-                                    last_minutes: ev && ev.room_split_last_minutes,
-                                    room: targetRoom,
-                                }),
-                            })
-                            : facialSlice
-                            ? await putRoomAssignmentWithConfirm(payload.booking_id, payload.date, targetRoom, { room_view_slice: payload.room_view_slice === 'pkg_facial' ? 'pkg_facial' : 'couple_facial' })
-                            : await putRoomAssignmentWithConfirm(payload.booking_id, payload.date, targetRoom);
+                        const res = await saveCalendarRoomChoice(payload.booking_id, payload.date, targetRoom, payload.room_view_slice);
                         if (res.status === 499) return;
                         if (res.ok) {
                             if (!(await tryApplyDayFromRoomMutationResponse(res))) loadDay({ soft: true });
@@ -15944,7 +15149,7 @@ function renderCalendar(data) {
                             const lk = calendarAppointmentOverlapLayoutKey(appointment);
                             const position = positions[lk] || positions[appointment.booking_id] || { left: 0, width: 100 };
                             try {
-                                const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, position, byRoom, colKey, slotStepMinutes);
+                                const block = createAppointmentBlock(appointment, timeSlot, slotIndex, timeSlots, position, byRoom, colKey, slotStepMinutes, roomOverlapIds.has(appointment.booking_id));
                                 cell.appendChild(block);
                             } catch (err) {
                                 console.error('Error rendering appointment block', appointment?.booking_id, err);
@@ -16002,7 +15207,6 @@ function renderCalendar(data) {
     requestAnimationFrame(() => {
         const unHead = grid.querySelector('.room-header-unassigned');
         if (unHead) grid.style.setProperty('--calendar-unassigned-col-width', Math.round(unHead.getBoundingClientRect().width) + 'px');
-        requestAnimationFrame(() => fitAllCalendarAppointmentContents());
     });
 }
 
@@ -16972,7 +16176,7 @@ function calendarCapacityCellHtml(slotStartMs, events, slotSpanMinutes = TIME_SL
         const rowTitle = uiTParams(
             'calendar.apptCapRowTitle',
             { min: String(dur), s: String(s), c: String(c), f: String(availF) },
-            `Next ${dur} min: up to ${s} new single(s), ${c} couple(s) (rooms + massage staff); ${availF} facial slot(s) free (min of FS pool after overlaps, massage staff, and ${sRoom} free single room(s) in window; planned ${plannedF} FS, peak ${peakF} facials overlapping).`
+            `Next ${dur}min: up to ${s} new single(s), ${c} couple(s) (rooms + massage staff); ${availF} facial slot(s) free (min of FS pool after overlaps, massage staff, and ${sRoom} free single room(s) in window; planned ${plannedF} FS, peak ${peakF} facials overlapping).`
         );
         const facialHintExtra = buildFacialNamedPoolHintLines(events, namedPool, slotStartMs, endMs, dup, roster, {
             availF,
@@ -17025,7 +16229,6 @@ function calendarCapacityCellHtml(slotStartMs, events, slotSpanMinutes = TIME_SL
 }
 
 let squareBlockCache = null;
-let squareBlockForceNext = false;
 let squareBlockFetchGen = 0;
 
 function squareBlockLocalMinutes(iso) {
@@ -17179,10 +16382,8 @@ function applySquareBlockMarks() {
 async function refreshSquareBlockHints() {
     const date = document.getElementById('dateInput')?.value || '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
-    const force = squareBlockForceNext;
-    squareBlockForceNext = false;
     const now = Date.now();
-    if (!force && squareBlockCache && squareBlockCache.date === date && (now - squareBlockCache.at) < 90000) {
+    if (squareBlockCache && squareBlockCache.date === date && (now - squareBlockCache.at) < 90000) {
         applySquareBlockMarks();
         return;
     }
@@ -17688,8 +16889,9 @@ async function showAppointmentDetailModal(aptInput) {
             </label>
             <label class="facial-portion-field">Facial room
                 <select class="modal-facial-room" ${!canEdit ? 'disabled' : ''}>
-                    <option value="" ${!(apt.facial_portion_room) || apt.facial_portion_room === apt.room ? 'selected' : ''}>Same room</option>
-                    ${validRooms.filter(r => r !== 'UNASSIGNED').map(r => `<option value="${r}" ${apt.facial_portion_room === r ? 'selected' : ''}>${escapeHtml(formatRoomForPanel(r))}</option>`).join('')}
+                    <option value="AUTO" ${apt.facial_room_mode === 'auto' ? 'selected' : ''}>Auto${apt.facial_room_mode === 'auto' && apt.facial_portion_room ? ' · ' + escapeHtml(formatRoomForPanel(apt.facial_portion_room)) : ''}</option>
+                    <option value="SAME" ${apt.facial_room_mode === 'same' || (apt.facial_room_mode !== 'auto' && !apt.facial_portion_room) ? 'selected' : ''}>Same room</option>
+                    ${validRooms.filter(r => r !== 'UNASSIGNED' && r !== apt.room).map(r => `<option value="${r}" ${apt.facial_room_mode !== 'auto' && apt.facial_portion_room === r ? 'selected' : ''}>${escapeHtml(formatRoomForPanel(r))}</option>`).join('')}
                 </select>
             </label>
         </div>` : '';
@@ -18331,19 +17533,11 @@ async function showAppointmentDetailModal(aptInput) {
             });
         });
         async function saveFacialLayout(at, room) {
-            const ev = (currentData && currentData.events) ? currentData.events.find(e => e.booking_id === apt.booking_id) : null;
-            const roomVal = room && room !== apt.room ? room : null;
-            if (ev) {
-                ev.facial_at = at;
-                ev.facial_portion_room = roomVal;
-                momDiscardStaleDayLoads();
-                momPaintCalendarKeepingPlace();
-            }
             try {
                 const res = await fetch('/api/booking/facial-layout', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ booking_id: apt.booking_id, date, at, room: roomVal }),
+                    body: JSON.stringify({ booking_id: apt.booking_id, date, at, room }),
                 });
                 if (res.ok) {
                     await loadDay({ soft: true });
@@ -18354,8 +17548,7 @@ async function showAppointmentDetailModal(aptInput) {
         bodyEl.querySelectorAll('.facial-at-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
                 bodyEl.querySelectorAll('.facial-at-btn').forEach((b) => b.classList.toggle('is-on', b === btn));
-                const roomSel = bodyEl.querySelector('.modal-facial-room');
-                void saveFacialLayout(btn.dataset.at || 'end', roomSel ? roomSel.value : '');
+                void saveFacialLayout(btn.dataset.at || 'end');
             });
         });
         const facialRoomSel = bodyEl.querySelector('.modal-facial-room');
@@ -18775,7 +17968,7 @@ function syncAppointmentInProgressClasses() {
     });
 }
 
-function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots, position = { left: 0, width: 100 }, byRoom = false, columnTherapist = null, slotStepMinutes = TIME_SLOT_MINUTES) {
+function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots, position = { left: 0, width: 100 }, byRoom = false, columnTherapist = null, slotStepMinutes = TIME_SLOT_MINUTES, hasRoomOverlap = false) {
     const block = document.createElement('div');
     const extraClass = appointment.is_voice_test ? ' voice-test' : '';
     const createdAt = appointment.created_at;
@@ -18880,6 +18073,10 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         ? Number(appointment.prepayment_amount) : null;
     const prepaymentBadge = (prepaymentAmount != null && prepaymentAmount > 0)
         ? `<span class="appointment-prepayment-badge"><span class="prepayment-check">✓</span> $${prepaymentAmount.toFixed(2)} ${escapeHtml(uiT('calendar.prepaymentWord', 'prepayment'))}</span>` : '';
+    const paid = isCheckoutServicesPaid(dateStr, appointment.booking_id, appointment);
+    const paidTitle = prepaymentAmount > 0
+        ? ` title="${escapeHtml('$' + prepaymentAmount.toFixed(2) + ' ' + uiT('calendar.prepaymentWord', 'prepayment'))}"`
+        : '';
     const visits = appointment.customer_visits != null ? Number(appointment.customer_visits) : null;
     const LOYALTY_MIN_VISITS = 20;
     const isLoyaltyCustomer = visits != null && !Number.isNaN(visits) && visits >= LOYALTY_MIN_VISITS;
@@ -18888,11 +18085,6 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const loyaltyTitleRaw = uiTParams('calendar.badgeLoyaltyTitle', { n: String(visits) }, 'Loyalty customer — {n} visits in profile');
     const loyaltyBadge = isLoyaltyCustomer
         ? `<span class="appointment-loyalty-badge" title="${escapeHtml(loyaltyTitleRaw)}">LOYAL</span>`
-        : '';
-    const newBadgeT = escapeHtml(uiT('calendar.badgeNewTitle', 'Booked in the last hour'));
-    const newBadge = isNew ? `<span class="appointment-new-badge" title="${newBadgeT}">NEW</span>` : '';
-    const roomOverrideBadge = appointment.room_placement_override === true
-        ? `<span class="appointment-room-override-badge" title="${escapeHtml(uiT('room.overrideBadgeTitle', 'Room override — placed while the calendar showed this room as unavailable; confirm on the floor.'))}">${escapeHtml(uiT('room.overrideBadgeShort', 'OVR'))}</span>`
         : '';
     const backWalkAlertRaw = (appointment.back_walking_room_alert || '').trim();
     const backWalkBadge = backWalkAlertRaw
@@ -18923,11 +18115,6 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         : (earlyFacts
             ? `<div class="appointment-early-note" title="${escapeHtml(earlyFacts.title)}">${earlyCardNoteHtml(earlyFacts)}</div>`
             : '');
-    const sqHintLetters = isSquareOriCalendarHintOn() ? squareOriginalTherapistFirstThreeLetters(appointment) : '';
-    const oriFullForHint = (appointment.original_therapist || '').trim();
-    const sqHintInBoxHtml = sqHintLetters
-        ? `<span class="appointment-square-ms-hint-bg" aria-hidden="true" title="${escapeHtml(oriFullForHint || sqHintLetters)}">${escapeHtml(sqHintLetters)}</span>`
-        : '';
     const bookedBy = appointment.booked_by;
     const anyAvailDisplay = customerAnyAvailEffective(appointment);
     const oriName = (appointment.original_therapist || '').trim() || '—';
@@ -18971,19 +18158,60 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         : (bookedBy === 'us'
             ? `<span class="appointment-booked-by-us-group" title="${escapeHtml(byUsTitle)}"><span class="appointment-booked-by appointment-booked-by-us" aria-label="Booked by us" title="${escapeHtml(byUsTitle)}">📞</span>${byUsNamesHtml}</span>`
             : '');
-    /* Minimal: time/Rm → masseuse chips (intent only: online request + notes) → 📞 last for booked_by us */
+    /* Minimal: show requested names ahead of the customer and service text. */
     const calendarMinimalMasseuseHtml = CALENDAR_CARD_MINIMAL ? calendarMinimalMasseuseStackHtml(appointment, therapists) : '';
     const calendarMasseuseUnderMetaHtml = !CALENDAR_CARD_MINIMAL ? calendarIntentMasseuseStackHtml(appointment, therapists) : '';
-    const bookedByUsPhoneBottomHtml = (CALENDAR_CARD_MINIMAL && bookedBy === 'us')
-        ? `<div class="appointment-calendar-us-phone-row"><span class="appointment-booked-by appointment-booked-by-us" aria-label="Booked by us" title="${escapeHtml(byUsTitle)}">📞</span></div>`
+    const bookedByUsPhoneHtml = (CALENDAR_CARD_MINIMAL && bookedBy === 'us')
+        ? `<span class="appointment-booked-by appointment-booked-by-us" aria-label="Booked by us" title="${escapeHtml(byUsTitle)}">📞</span>`
         : '';
-    const topRightMetaHtml = `<div class="appointment-calendar-top-right">
+    const roomChoices = [...PHYSICAL_ROOM_IDS_CAP, '02D', 'UNASSIGNED'];
+    const canQuickChangeRoom = canEdit && appointment.room !== 'ADDON' && appointment.booking_id;
+    const quickRoomLabel = escapeHtml(uiT('room.quickChange', 'Change room'));
+    const quickRoomHtml = canQuickChangeRoom
+        ? `<select class="appointment-inline-room appointment-quick-room" aria-label="${quickRoomLabel}: ${escapeHtml(appointment.customer || '')}" title="${quickRoomLabel}">
+            ${roomChoices.map(room => `<option value="${room}" ${room === (displayRoomForCard || 'UNASSIGNED') ? 'selected' : ''}>${escapeHtml(room === 'UNASSIGNED' ? uiT('calendar.unassigned', 'UNASSIGNED') : formatRoomForPanel(room))}</option>`).join('')}
+        </select>`
+        : `<span class="appointment-inline-room">${escapeHtml(roomCompact)}</span>`;
+    const secondaryRoomSlice = [
+        'pkg_facial', 'couple_facial', '02d_facial', 'room_split_rest', 'square_stack_b',
+    ].includes(appointment._roomViewSlice);
+    const lockAppointment = secondaryRoomSlice
+        ? currentData?.events?.find(event => event.booking_id === appointment.booking_id)
+        : appointment;
+    const canToggleRoomLock = canQuickChangeRoom && lockAppointment
+        && [...PHYSICAL_ROOM_IDS_CAP, '02D'].includes(lockAppointment.room);
+    const pendingRoomLock = pendingRoomLocks.get(appointment.booking_id);
+    const displayedRoomLock = pendingRoomLock ?? roomLocked;
+    const lockLabel = escapeHtml(uiT('room.unlockOne', 'Unlock this appointment’s room'));
+    const stagedRoomLock = roomLockSelection?.changes.get(appointment.booking_id)?.locked ?? displayedRoomLock;
+    const checkboxLabel = escapeHtml(uiT('room.lockOne', 'Lock this appointment’s room'));
+    const roomLockCheckboxHtml = canToggleRoomLock
+        ? `<input class="appointment-room-lock-checkbox" type="checkbox" data-booking-id="${escapeHtml(appointment.booking_id)}" aria-label="${checkboxLabel}: ${escapeHtml(appointment.customer || '')}" ${stagedRoomLock ? 'checked' : ''} ${pendingRoomLock !== undefined ? 'disabled' : ''}>`
+        : '';
+    const roomLockBadgeHtml = !displayedRoomLock ? '' : canToggleRoomLock
+        ? `<button type="button" class="appointment-top-room-lock appointment-room-lock-toggle" aria-label="${lockLabel}" title="${lockLabel}" ${pendingRoomLock !== undefined ? 'disabled aria-busy="true"' : ''}>🔒</button>`
+        : `<span class="appointment-top-room-lock" role="img" aria-label="${checkboxLabel}">🔒</span>`;
+    const paymentBadgesHtml = `<span class="appointment-payment-status">
+        ${roomLockBadgeHtml}
+        <span class="appointment-paid-badge"${paidTitle}${paid ? '' : ' hidden'}>${escapeHtml(uiT('calendar.paidBadge', 'Paid'))}</span>
+        ${prepaymentBadge}
+    </span>`;
+    const packageSlice = ['pkg_massage', 'pkg_facial'].includes(appointment._roomViewSlice) ? appointment._roomViewSlice : '';
+    const packageAppointment = packageSlice
+        ? currentData?.events?.find((event) => event.booking_id === appointment.booking_id)
+        : appointment;
+    const packageWindow = (!appointment._roomViewSlice || packageSlice) && packageFacialWindow(packageAppointment);
+    const packageLayoutHtml = CALENDAR_CARD_MINIMAL && packageWindow
+        ? calendarPackageLayoutHtml(packageAppointment, packageWindow, packageSlice, canEdit)
+        : '';
+    const compactMetaHtml = CALENDAR_CARD_MINIMAL && !packageLayoutHtml ? `<div class="appointment-inline-meta" title="${boxTitle}">
+        <span class="appointment-inline-meta-part"><span class="appointment-inline-start">${escapeHtml(startShort)}</span><span aria-hidden="true">·</span><span>${escapeHtml(durStr)}</span></span>
+        <span class="appointment-inline-meta-part"><span aria-hidden="true">·</span>${quickRoomHtml}${roomLockCheckboxHtml}</span>
+    </div>` : '';
+    const topRightMetaHtml = CALENDAR_CARD_MINIMAL ? '' : `<div class="appointment-calendar-top-right">
         ${badgeLineHtml}
-        ${isNew ? newBadge : ''}
-        ${roomOverrideBadge}
         ${backWalkBadge}
         <div class="appointment-time-duration-box ${calendarDurationTierClass(durRound)}" title="${boxTitle}">
-            ${sqHintInBoxHtml}
             <div class="appointment-time-duration-stack">
             <span class="appointment-start-compact">${formatCalendarTimeColumnHtml(startTime)}</span>
             <span class="appointment-duration-compact">${escapeHtml(durStr)}</span>
@@ -18992,9 +18220,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
                 : `<span class="appointment-room-compact ${roomColClass}">${escapeHtml(roomCompact)}</span>`}
             </div>
         </div>
-        ${calendarMinimalMasseuseHtml}
         ${calendarMasseuseUnderMetaHtml}
-        ${bookedByUsPhoneBottomHtml}
     </div>`;
     const customerShort = calendarCustomerHeadlineShort(appointment);
     const partnerFullForTitle = couplePartnerFullNameForDisplay(appointment);
@@ -19013,7 +18239,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         ? `<span class="appointment-notes-indicator" data-notes="${notesEscapedForAttr}">📝</span>`
         : '';
     const isFacial = serviceLower.includes('facial') || String(displayService).toLowerCase().includes('facial');
-    let serviceClass = isFacial ? ' appointment-headline-service-facial' : '';
+    let serviceClass = '';
     if (isLuxury) serviceClass += ' appointment-headline-service-luxury';
     if (isExclusive) serviceClass += ' appointment-headline-service-exclusive';
     const roomSplitFacial = (serviceStr + ' ' + displayService).toLowerCase().includes('facial');
@@ -19029,7 +18255,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const rawCatalogService = ((displayService && displayService.trim()) ? displayService.trim() : serviceStr);
     let serviceDisplayStr = calendarStripPainReliefOilFromServiceLine(sliceServicePrefix + uiCatalogLine(rawCatalogService));
     if (isCouple && !appointment._roomViewSlice) {
-        serviceDisplayStr = calendarReorderCoupleServiceHeadline(serviceDisplayStr, durRound);
+        serviceDisplayStr = calendarCoupleCardServiceHeadline(serviceDisplayStr);
     }
     const is3Senses = serviceLower.includes('3 senses');
     const t3s = escapeHtml(uiT('calendar.badge3sTitle', '3 Senses'));
@@ -19043,11 +18269,11 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     const cuppingIconHtml = appointmentCuppingIconHtml(appointment);
     const bianStoneIconHtml = appointmentBianStoneIconHtml(appointment);
     const painReliefIconHtml = appointmentPainReliefOilIconHtml(appointment);
-    const facialApptLabel = escapeHtml(uiT('calendar.facialApptAria', 'Facial appointment'));
-    const facialControlsHtml = facialPortionControlHtml(appointment, therapists, canEdit);
-    const facialPortionMarkHtml = packageFacialMarkHtml(appointment, facialControlsHtml);
-    const facialMaskFooterHtml = (isFacial && !facialPortionMarkHtml)
-        ? `<div class="appointment-facial-mask-wrap" role="img" aria-label="${facialApptLabel}" title="${facialApptLabel}">${CALENDAR_FACIAL_MASK_SVG}</div>`
+    const serviceSlice = appointment._roomViewSlice;
+    const hasFacialService = ['pkg_facial', 'couple_facial'].includes(serviceSlice)
+        || (!['pkg_massage', 'couple_massage'].includes(serviceSlice) && (isFacial || isFacialWithMassage || isLuxury));
+    const facialWatermarkHtml = hasFacialService
+        ? `<div class="appointment-facial-watermark" aria-hidden="true">${CALENDAR_FACIAL_MASK_SVG}</div>`
         : '';
     const loyaltyNameClass = isLoyaltyCustomer ? ' appointment-headline-name--loyalty' : '';
     const masseuseRowHtml = (!CALENDAR_CARD_MINIMAL && bookedByBadge)
@@ -19058,11 +18284,14 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         ? `<span class="appointment-square-stack-note">${escapeHtml(appointment._squareStackNote)}</span>`
         : '';
     const googleReviewStarsHtml = checkoutGoogleReviewStarsHtml(appointment);
-    const headlineMainInner = `<span class="appointment-headline-name${loyaltyNameClass}"${coupleNameTitle}>${escapeHtml(customerShort)}${occasionIconsHtml}${googleReviewStarsHtml}</span><span class="appointment-headline-service${serviceClass}">${serviceHeadlineHtml}</span>${squareStackNoteHtml}${badge3S}${badgeLux}${badgeExc}${cuppingIconHtml}${bianStoneIconHtml}${painReliefIconHtml}${notesIndicatorHtml}`;
-    const headlineHtml = `<div class="appointment-headline appointment-headline--float-meta">${topRightMetaHtml}<div class="appointment-headline-main">${headlineMainInner}</div>${masseuseRowHtml}${lateMarkHtml}</div>`;
+    const compactBadgesHtml = CALENDAR_CARD_MINIMAL
+        ? `${bookedByUsPhoneHtml}${backWalkBadge}${badgeLineHtml}`
+        : '';
+    const headlineMainInner = `${calendarMinimalMasseuseHtml}<span class="appointment-headline-name${loyaltyNameClass}"${coupleNameTitle}>${escapeHtml(customerShort)}${occasionIconsHtml}${googleReviewStarsHtml}</span>${packageLayoutHtml}${packageLayoutHtml ? roomLockCheckboxHtml : ''}${compactMetaHtml}<span class="appointment-headline-service${serviceClass}">${serviceHeadlineHtml}</span>${notesIndicatorHtml}${compactBadgesHtml}${squareStackNoteHtml}${badge3S}${badgeLux}${badgeExc}${cuppingIconHtml}${bianStoneIconHtml}${painReliefIconHtml}`;
+    const inlineMetaClass = CALENDAR_CARD_MINIMAL ? ' appointment-headline--inline-meta' : '';
+    const headlineHtml = `<div class="appointment-headline appointment-headline--float-meta${inlineMetaClass}">${topRightMetaHtml}<div class="appointment-headline-main">${headlineMainInner}</div>${masseuseRowHtml}${lateMarkHtml}</div>`;
     const customerServiceRows = '';
     const roomWrapHtml = `<span class="room-wrap" title="${escapeHtml(lockTitle)}">
-                <span class="room-lock">${roomLocked ? '🔒' : '🔓'}</span>
                 <span class="appointment-room ${appointment.room === 'UNASSIGNED' ? 'unassigned' : ''}" 
                      data-booking-id="${appointment.booking_id}"
                      data-current-room="${appointment.room}"
@@ -19109,9 +18338,9 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
         : `<span class="appointment-time">${timeStr}</span>${roomWrapHtml}${mtRowHtml}`;
     const roomRowHtml = byRoom ? `<div class="appointment-room-row">${roomWrapHtml}</div>` : '';
     const blockBodyHtml = CALENDAR_CARD_MINIMAL
-        ? `${prepaymentBadge}
-        ${headlineHtml}${facialMaskFooterHtml}`
-        : `${prepaymentBadge}
+        ? `${paymentBadgesHtml}
+        ${headlineHtml}`
+        : `${paymentBadgesHtml}
         ${headlineHtml}
         <div class="appointment-top-row">
             ${topRowContent}
@@ -19146,24 +18375,18 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
             <label class="luxury-mini-done-label"><input type="checkbox" class="luxury-mini-done" data-booking-id="${appointment.booking_id}" ${luxuryMiniDone ? 'checked' : ''} ${!canEdit ? 'disabled' : ''} /> ${escapeHtml(uiT('luxury.miniFacialDone', 'Mini facial done'))}</label>
         </div>
         ` : ''}
-        ${isPast && !appointment.appointment_locked ? '<button type="button" class="unlock-past-btn">' + escapeHtml(uiT('modal.unlockPast', 'Unlock to edit')) + '</button>' : ''}${facialMaskFooterHtml}`;
-    block.innerHTML = `${davidGoldDecorHtml}${facialPortionMarkHtml}<div class="appointment-block-fit">${blockBodyHtml}</div>`;
-    const faceStartSplit = block.querySelector('.appt-face-split--start');
-    if (faceStartSplit) {
-        block.classList.add('appointment-facial-first');
-        const facePct = faceStartSplit.style.getPropertyValue('--face-pct');
-        if (facePct) block.style.setProperty('--face-pct', facePct);
-        const svc = block.querySelector('.appointment-headline-service');
-        if (svc) {
-            svc.classList.add('appointment-service-below-facial');
-            block.appendChild(svc);
-        }
+        ${isPast && !appointment.appointment_locked ? '<button type="button" class="unlock-past-btn">' + escapeHtml(uiT('modal.unlockPast', 'Unlock to edit')) + '</button>' : ''}`;
+    block.innerHTML = `${davidGoldDecorHtml}${facialWatermarkHtml}<div class="appointment-block-content">${blockBodyHtml}</div>`;
+    if (hasRoomOverlap) {
+        const label = document.createElement('span');
+        label.className = 'appointment-room-overlap-label';
+        label.textContent = uiT('calendar.roomOverlap', 'Room overlap');
+        block.classList.add('appointment-room-overlap');
+        block.title = `${label.textContent} · ${block.title}`;
+        block.appendChild(label);
     }
     if (CALENDAR_CARD_MINIMAL) block.classList.add('appointment-block-minimal');
     else block.classList.remove('appointment-block-minimal');
-    if (facialPortionMarkHtml) block.classList.remove('appointment-has-facial-mask');
-    else if (isFacial) block.classList.add('appointment-has-facial-mask');
-    else block.classList.remove('appointment-has-facial-mask');
 
     const notesIndicator = block.querySelector('.appointment-notes-indicator');
     if (notesIndicator && notesText) {
@@ -19199,9 +18422,40 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     
     const date = document.getElementById('dateInput') && document.getElementById('dateInput').value;
 
+    const packageEdit = block.querySelector('.appointment-package-edit');
+    if (packageEdit && date) {
+        packageEdit.addEventListener('click', (event) => {
+            event.stopPropagation();
+            openCalendarPackageLayoutPanel(packageEdit, packageAppointment, date);
+        });
+    }
+    const quickRoom = block.querySelector('.appointment-quick-room');
+    if (quickRoom) {
+        quickRoom.addEventListener('change', async () => {
+            const previousRoom = displayRoomForCard || 'UNASSIGNED';
+            if (!date || quickRoom.value === previousRoom) return;
+            quickRoom.disabled = true;
+            try {
+                const response = await saveCalendarRoomChoice(appointment.booking_id, date, quickRoom.value, appointment._roomViewSlice);
+                if (response.ok) {
+                    if (!(await tryApplyDayFromRoomMutationResponse(response))) await loadDay({ soft: true });
+                } else if (response.status !== 409 && response.status !== 499) {
+                    const error = await response.json().catch(() => ({}));
+                    alert(error.detail || uiT('room.updateFailed', 'Could not update room.'));
+                }
+            } catch (error) {
+                console.error('Quick room change failed', error);
+                alert(uiT('room.updateFailed', 'Could not update room.'));
+            } finally {
+                quickRoom.disabled = false;
+                quickRoom.value = previousRoom;
+            }
+        });
+    }
+
     // Drag: reassign to another masseuse when dropped on a different column
     block.addEventListener('dragstart', (e) => {
-        if (e.target.closest('input, select, button')) {
+        if (roomLockSelection || e.target.closest('input, select, button')) {
             e.preventDefault();
             return;
         }
@@ -19217,24 +18471,47 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     });
     block.addEventListener('dragend', () => block.classList.remove('dragging'));
     
-    // Room lock icon: click to unlock room (re-run auto-assign)
-    const roomLockEl = block.querySelector('.room-lock');
-    if (roomLockEl && roomLocked && canEdit) {
-        roomLockEl.style.cursor = 'pointer';
-        roomLockEl.addEventListener('click', async (e) => {
-            e.stopPropagation();
-            if (!date) return;
+    const roomLockEl = block.querySelector('.appointment-room-lock-toggle');
+    if (roomLockEl) {
+        roomLockEl.addEventListener('click', async (event) => {
+            event.stopPropagation();
+            const bookingId = appointment.booking_id;
+            if (!date || roomLockSelection || pendingRoomLocks.has(bookingId)) return;
+            pendingRoomLocks.set(bookingId, false);
+            roomLockEl.hidden = true;
             try {
                 const res = await fetch('/api/room/unlock', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ booking_id: appointment.booking_id, date })
+                    body: JSON.stringify({ booking_id: bookingId, date, room: lockAppointment.room })
                 });
-                if (res.ok) {
-                    if (!(await tryApplyDayFromRoomMutationResponse(res))) loadDay({ soft: true });
+                if (!res.ok) {
+                    const error = await res.json().catch(() => ({}));
+                    throw new Error(error.detail || uiT('room.updateFailed', 'Could not update room.'));
                 }
-            } catch (err) { console.error(err); }
+                if (document.getElementById('dateInput')?.value === date) {
+                    patchEventInCurrentData(bookingId, { room_locked: false });
+                    if (!(await tryApplyDayFromRoomMutationResponse(res))) await loadDay({ soft: true });
+                }
+            } catch (err) {
+                roomLockEl.hidden = false;
+                showError(`${appointment.customer || uiT('word.appointment', 'Appointment')}: ${err.message}`);
+            } finally {
+                pendingRoomLocks.delete(bookingId);
+                if (document.getElementById('dateInput')?.value === date) momPaintCalendarKeepingPlace();
+            }
         });
+    }
+    const checkbox = block.querySelector('.appointment-room-lock-checkbox');
+    if (checkbox) {
+        block.classList.add('appointment-room-lock-selectable');
+        checkbox.addEventListener('change', () => updateRoomLockCheckbox(lockAppointment, checkbox.checked));
+        block.addEventListener('click', (event) => {
+            if (!roomLockSelection || event.target === checkbox) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (!checkbox.disabled) updateRoomLockCheckbox(lockAppointment, !checkbox.checked);
+        }, true);
     }
     
     // Therapist select: save and lock
@@ -19364,106 +18641,6 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
             } catch (err) { console.error(err); }
         });
     }
-    const faceControls = block.querySelector('.appt-face-controls');
-    if (faceControls && dateStr && canEdit) {
-        faceControls.addEventListener('mousedown', (e) => e.stopPropagation());
-        faceControls.addEventListener('click', (e) => e.stopPropagation());
-        const paintFace = (patch) => {
-            Object.assign(appointment, patch);
-            const ev = (currentData && currentData.events) ? currentData.events.find((x) => x.booking_id === appointment.booking_id) : null;
-            if (ev) Object.assign(ev, patch);
-            if (typeof momDiscardStaleDayLoads === 'function') momDiscardStaleDayLoads();
-            if (typeof momPaintCalendarKeepingPlace === 'function') momPaintCalendarKeepingPlace();
-        };
-        faceControls.querySelectorAll('.appt-face-at').forEach((btn) => {
-            btn.addEventListener('click', async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                const at = btn.dataset.at === 'start' ? 'start' : 'end';
-                paintFace({ facial_at: at });
-                try {
-                    const res = await fetch('/api/booking/facial-layout', {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            booking_id: appointment.booking_id,
-                            date: dateStr,
-                            at,
-                            room: appointment.facial_portion_room || null,
-                        }),
-                    });
-                    if (res.ok) loadDay({ soft: true });
-                } catch (err) { console.error(err); }
-            });
-        });
-        const faceWho = faceControls.querySelector('.appt-face-who-btn');
-        if (faceWho) {
-            faceWho.addEventListener('mousedown', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                block.draggable = false;
-            });
-            faceWho.addEventListener('click', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                const already = document.querySelector('.appt-face-who-menu');
-                closeFacialWhoMenus();
-                if (already) {
-                    block.draggable = true;
-                    return;
-                }
-                const names = facialSpecialistChoiceNames();
-                const menu = document.createElement('div');
-                menu.className = 'appt-face-who-menu';
-                const current = (appointment.facial_specialist || '').trim();
-                const row = (value, label, on) => `<button type="button" class="appt-face-who-opt${on ? ' is-on' : ''}" data-name="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
-                menu.innerHTML = row('', 'Same person', !current) + names.map((n) => row(n, facialSpecialistListLabel(n), n === current)).join('');
-                document.body.appendChild(menu);
-                const card = block.getBoundingClientRect();
-                const rect = faceWho.getBoundingClientRect();
-                const menuWidth = Math.max(96, Math.min(card.width - 8, window.innerWidth - 16));
-                const left = Math.max(8, Math.min(card.left + 4, window.innerWidth - menuWidth - 8));
-                menu.style.width = menuWidth + 'px';
-                menu.style.left = left + 'px';
-                const menuHeight = 118;
-                if (rect.top - menuHeight > 8) {
-                    menu.style.top = (rect.top - 4) + 'px';
-                    menu.style.transform = 'translateY(-100%)';
-                } else {
-                    menu.style.top = Math.min(rect.bottom + 4, window.innerHeight - menuHeight - 8) + 'px';
-                }
-                menu.addEventListener('mousedown', (ev) => ev.stopPropagation());
-                menu.querySelectorAll('.appt-face-who-opt').forEach((opt) => {
-                    opt.addEventListener('click', async (ev) => {
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        const therapist = opt.dataset.name || null;
-                        closeFacialWhoMenus();
-                        block.draggable = true;
-                        paintFace({ facial_specialist: therapist });
-                        try {
-                            const res = await fetch('/api/booking/facial-specialist', {
-                                method: 'PUT',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ booking_id: appointment.booking_id, date: dateStr, therapist }),
-                            });
-                            if (res.ok) loadDay({ soft: true });
-                        } catch (err) { console.error(err); }
-                    });
-                });
-                setTimeout(() => {
-                    const close = (ev) => {
-                        if (menu.contains(ev.target) || ev.target === faceWho) return;
-                        closeFacialWhoMenus();
-                        block.draggable = true;
-                        document.removeEventListener('mousedown', close, true);
-                    };
-                    document.addEventListener('mousedown', close, true);
-                }, 0);
-            });
-        }
-    }
-
     // Single click: dismiss unassigned flash so it stops flashing
     block.addEventListener('click', function(e) {
         if (e.target.closest('input, select, button')) return;
@@ -19475,7 +18652,7 @@ function createAppointmentBlock(appointment, timeSlot, _slotIndex, _allTimeSlots
     });
     // Double-click on block (not on inputs) opens full-detail popup
     block.addEventListener('dblclick', function(e) {
-        if (e.target.closest('input, select, button')) return;
+        if (roomLockSelection || e.target.closest('input, select, button')) return;
         if (appointment.room === 'UNASSIGNED') {
             const d = document.getElementById('dateInput') && document.getElementById('dateInput').value;
             if (d) setUnassignedFlashDismissed(d, appointment.booking_id);
@@ -20030,19 +19207,12 @@ function updateCurrentTimeLine() {
             }
             const timeSlotEls = grid.querySelectorAll('.time-slot[data-slot-index="' + slotStr + '"]');
             const timeSlotEl = timeSlotEls[0] || null;
-            const staffCellEl = grid.querySelector('.staff-col-cell[data-slot-index="' + slotStr + '"]');
-            const roomsCellEl = grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]');
-            const capacityCellEl = grid.querySelector('.capacity-cell[data-slot-index="' + slotStr + '"]');
             timeSlotEls.forEach((el) => el.classList.add('current-time-slot'));
-            if (staffCellEl) staffCellEl.classList.add('current-time-slot');
-            if (roomsCellEl) roomsCellEl.classList.add('current-time-slot');
-            if (capacityCellEl) capacityCellEl.classList.add('current-time-slot');
             grid.querySelectorAll('.appointment-cell[data-time-slot="' + slotStr + '"]').forEach(el => el.classList.add('current-time-slot'));
             syncCalendarPastRows(grid, rowIdx);
 
             // Anchor on an appointment cell (not the sticky time column) so the line matches the row.
             const anchor = grid.querySelector('.appointment-cell[data-time-slot="' + slotStr + '"]')
-                || grid.querySelector('.rooms-cell[data-slot-index="' + slotStr + '"]')
                 || timeSlotEl
                 || slot0El;
             const c = momCalendarTimeLineScrollParent();
@@ -20078,8 +19248,6 @@ function momApplyLanguage() {
         window.MOM_I18N.applyStaticI18n();
     }
     updateDateDayOfWeek();
-    refreshHeaderToolbarLinksToggleTitles();
-    checkApiStatus();
     updateCheckinPanelTitle();
     updateCheckoutPanelTitle();
     syncDeskNoteLangToggleButtons();
@@ -20099,7 +19267,7 @@ function momApplyLanguage() {
         updateHeaderDateHoverSummary(currentData);
         renderNextAvailable(currentData.next_couple_available, currentData.next_single_available);
         renderCustomerRequestsSummary(currentData.events, currentData.therapists);
-        renderFacialSummary(currentData.facial_summary);
+        renderFacialSummary(currentData.facial_summary, currentData.events);
         renderTherapistOrderBar(currentData.therapists, currentData.therapist_order, currentData.date);
         renderCalendar(currentData);
         showUnassigned(currentData.events);

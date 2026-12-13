@@ -1,11 +1,13 @@
 # 手动操作步骤 - 启动服务器
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 步骤 1: 停止所有服务器
 
 ### 方法 A: 使用 PowerShell（推荐）
 打开 PowerShell，运行：
 ```powershell
-Get-Process python | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 ### 方法 B: 使用任务管理器
@@ -36,7 +38,7 @@ Get-ChildItem -Path . -Recurse -Filter "*.pyc" | Remove-Item -Force
 
 或者运行：
 ```bash
-python clean_restart.py
+.\restart_server.ps1
 ```
 
 ---
@@ -86,12 +88,12 @@ INFO:     Uvicorn running on http://127.0.0.1:8001
 
 ### 方法 B: 使用命令行
 ```bash
-python test_port_8001.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 或者：
 ```bash
-python final_test.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 ---
@@ -119,7 +121,7 @@ python final_test.py
 
 ```powershell
 # 1. 停止所有服务器
-Get-Process python | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 
 # 2. 等待几秒
 Start-Sleep -Seconds 5
@@ -128,7 +130,7 @@ Start-Sleep -Seconds 5
 python run_fresh.py
 
 # 4. 在另一个终端测试
-python test_port_8001.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 ---
@@ -142,7 +144,7 @@ python test_port_8001.py
 ### 显示 Mock Data
 - 检查 `.env` 文件
 - 查看服务器启动日志
-- 运行 `python verify_server_config.py`
+- 运行 `python -m tools.diagnostics.verify_server_config`
 
 ### 路由 404 错误
 - 确保使用最新代码

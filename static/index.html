@@ -6,7 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="theme-color" content="#007bff">
     <title>Spa Room Management Dashboard</title>
-    <link rel="stylesheet" href="/static/style.css?v=256">
+    <link rel="stylesheet" href="/static/style.css?v=295">
 </head>
 <body>
     <div class="container">
@@ -56,10 +56,6 @@
                             </select>
                         </div>
                     </div>
-                    <button type="button" id="checkinCheckoutBtn" class="checkin-checkout-btn" data-i18n-title="btn.checkinCheckoutTitle" title="Show or hide check-in and checkout panels" aria-expanded="false" aria-controls="checkinPanel checkoutPanel">
-                        <span class="checkin-checkout-label checkin-checkout-label--desktop" data-i18n-html="btn.checkinCheckout">Check-In<br>Check-Out</span>
-                        <span class="checkin-checkout-label checkin-checkout-label--mobile" data-i18n-html="btn.checkinCheckout">Check-In<br>Check-Out</span>
-                    </button>
                     <div class="header-date-inline">
                         <div class="date-quick-cluster">
                             <div class="date-quick-tabs" role="tablist" data-i18n-aria="date.quickTabsAria" aria-label="Jump to today or the next three days">
@@ -82,9 +78,6 @@
                     </div>
                     <span class="header-daylist-btns">
                         <button type="button" id="todayAppointmentsListBtn" class="today-appointments-btn" data-i18n="btn.todayAppointments" data-i18n-title="btn.todayAppointmentsTitle" title="View and export the selected day’s appointments">Day list</button>
-                        <span class="header-day-lock-stack">
-                            <button type="button" id="dayLayoutLockFromTimeBtn" class="header-day-lock-from-time-btn" data-i18n="dayLayout.lockFromTime" data-i18n-title="dayLayout.lockFromTimeTitle" title="Lock only appointments starting at or after a time (leave earlier auto-assignments unpinned)">Lock from a time…</button>
-                        </span>
                         <button type="button" id="newAppointmentsListBtn" class="today-appointments-btn today-appointments-btn--secondary" hidden data-i18n="btn.newAppointments" data-i18n-title="btn.newAppointmentsTitle" title="Recently booked Square appointments">New Appointments</button>
                     </span>
                     <div id="historySquareResyncWrap" class="history-square-resync-wrap" hidden>
@@ -94,40 +87,26 @@
                 <div class="top-bar-row top-bar-row-summaries">
                     <details id="momPhoneSummariesDetails" class="mom-phone-summaries-details" open>
                         <summary class="mom-phone-summaries-summary">
-                            <span class="mom-phone-summaries-summary-sr" data-i18n="summaries.phoneFoldSr">Requested therapist list and facial schedule</span>
-                            <span class="mom-phone-summaries-summary-label" data-i18n="summaries.phoneFoldLabel">Requested therapist · Facials</span>
+                            <span class="mom-phone-summaries-summary-sr" data-i18n="summaries.phoneFoldSr">Show therapist order</span>
+                            <span class="mom-phone-summaries-summary-label" data-i18n="summaries.phoneFoldLabel">Therapist order</span>
                             <span class="mom-phone-summaries-chevron" aria-hidden="true">▼</span>
                         </summary>
                         <div class="mom-phone-summaries-body-inner">
-                            <div id="customerRequestsPanel" class="customer-requests-panel" style="display: none;">
-                                <div class="customer-requests-panel-inner">
-                                    <button type="button" id="customerRequestsToggle" class="customer-requests-toggle" aria-expanded="true" aria-controls="customerRequestsBar" title="Hide requested therapist list">
-                                        <span class="customer-requests-toggle-icon" aria-hidden="true">▼</span>
-                                    </button>
-                                    <div id="customerRequestsBar" class="customer-requests-bar"></div>
-                                </div>
-                            </div>
-                            <div id="facialSummaryBar" class="facial-summary-bar facial-summary-box" style="display: none;"></div>
-                            <div id="nextAvailable" class="next-available next-available--inline next-room-availability-box" style="display: none;"></div>
                             <div id="therapistOrderBar" class="therapist-order-bar" style="display: none;"></div>
                         </div>
                     </details>
                 </div>
                 <div class="controls">
-                    <button type="button" id="squareOriHintToggle" class="square-ori-hint-toggle" data-i18n="btn.squareOriHint" data-i18n-title="btn.squareOriHintTitle" aria-pressed="false" title="Show Square-booked masseuse (first 3 letters) as a light watermark on each appointment card">ORI</button>
-                    <label id="dayLayoutFreezeWrap" class="day-layout-freeze-icon-btn header-day-layout-freeze" data-i18n-title="dayLayout.freezeLabel">
-                        <input type="checkbox" id="dayLayoutFreezeCb" data-i18n-aria="dayLayout.freezeAria" aria-label="Lock appointments for the day" />
-                        <span class="day-layout-freeze-icon" aria-hidden="true">🔒</span>
+                    <label id="dayLayoutFreezeWrap" class="day-layout-freeze-icon-btn header-day-layout-freeze" hidden>
+                        <input type="checkbox" id="dayLayoutFreezeCb" data-i18n-aria="dayLayout.unlockLegacy" aria-label="Review existing day locks" />
+                        <span class="day-layout-freeze-icon" aria-hidden="true" data-i18n="dayLayout.unlockLegacyShort">Unlock Day</span>
                     </label>
+                    <button type="button" id="roomLockModeBtn" class="room-lock-mode-btn" aria-pressed="false" data-i18n="room.lockModeStart">Lock Room</button>
+                    <span id="roomLockModeStatus" class="room-lock-mode-status" role="status" hidden></span>
+                    <a href="/static/grid.html" target="_blank" rel="noopener" class="reports-link tracking-sheet-link" id="dailyGridBtn" data-i18n="link.dailyGrid" data-i18n-title="link.dailyGridTitle" title="Open the Tracking Sheet for the selected date" onclick="openDailyGrid(event)">Tracking Sheet</a>
                     <button type="button" id="scratchPadBtn" class="scratch-pad-launch-btn" data-i18n="scratchPad.btn" data-i18n-title="scratchPad.btnTitle" title="Show or hide a movable scratch pad" aria-expanded="false" aria-controls="scratchPad">
                         <span data-i18n="scratchPad.btn">Pad</span>
                     </button>
-                    <button type="button" id="roomPhotoImportBtn" class="room-photo-import-btn" data-i18n="roomPhoto.btn" data-i18n-title="roomPhoto.btnTitle" title="Import handwritten rooms from a Square screenshot (choose or paste)" aria-expanded="false" aria-controls="roomPhotoImportModal">
-                        <span data-i18n="roomPhoto.btn">Photo</span>
-                    </button>
-                    <input type="file" id="roomPhotoImportFile" accept="image/png,image/jpeg,image/jpg,image/webp,image/*" hidden>
-                    <button id="loadBtn" onclick="loadDay()" data-i18n="btn.load">Load</button>
-                    <button id="refreshBtn" onclick="refreshDay()" data-i18n="btn.refresh">Refresh</button>
                     <div class="view-toggle-with-phone-peek">
                         <button type="button" id="viewToggleBtn" class="view-toggle-combined" data-i18n-title="view.toggleTitle" title="Toggle calendar view">
                             <span class="view-toggle-line view-toggle-room" data-i18n="view.byRoom">By Room</span>
@@ -145,26 +124,6 @@
                         <span class="lang-toggle-slot">
                             <button type="button" id="langToggleBtn" class="lang-toggle-btn" title="Language" aria-label="Language">EN</button>
                         </span>
-                        <button type="button" id="zhTranslateBtn" class="zh-translate-open-btn" data-i18n="zhBox.btn" data-i18n-title="zhBox.btnTitle" title="Type English or Chinese and translate it" aria-expanded="false" aria-controls="zhTranslateBox">译</button>
-                        <div class="header-toolbar-links">
-                            <button type="button" id="headerToolbarLinksToggle" class="header-toolbar-links-toggle" aria-expanded="true" aria-controls="headerToolbarLinksPanel" title="Hide report links and API status" aria-label="Hide report links and API status">
-                                <span class="header-toolbar-links-toggle-icon" aria-hidden="true">▼</span>
-                            </button>
-                            <div id="headerToolbarLinksPanel" class="header-toolbar-links-panel">
-                                <button type="button" class="reports-link reports-link--button header-toolbar-menu-daylist" id="todayAppointmentsMenuBtn" data-i18n="btn.todayAppointments" data-i18n-title="btn.todayAppointmentsTitle" title="View and export the selected day’s appointments">Day list</button>
-                                <button type="button" class="reports-link reports-link--button" id="undoRoomMenuBtn" style="display: none;" data-i18n="btn.undoRoom" data-i18n-title="btn.undoRoomTitle" title="Undo last room change for this day" onclick="undoRoomChange()">Undo room change</button>
-                                <a href="/static/reports.html" class="reports-link" target="_blank" data-i18n="link.masseuseReport">Masseuse report</a>
-                                <a href="/static/customers_hours_report.html" class="reports-link" target="_blank" data-i18n="link.customersHoursReport">Customers & hours</a>
-                                <a href="/static/services_report.html" class="reports-link" target="_blank" data-i18n="link.serviceSummary">Service summary</a>
-                                <a href="/static/grid.html" target="_blank" rel="noopener" class="reports-link" id="dailyGridBtn" data-i18n="link.dailyGrid" data-i18n-title="link.dailyGridTitle" title="Editable pay sheet by masseuse, separate from the calendar" onclick="openDailyGrid(event)">Pay sheet</a>
-                                <a href="/static/services.html" class="reports-link" target="_blank" data-i18n="link.servicesPay">Services & Pay</a>
-                                <a href="/static/checkin.html" class="reports-link" target="_blank" data-i18n="link.checkinKiosk" data-i18n-title="link.checkinKioskTitle" title="Customer check-in kiosk">Check-in</a>
-                                <a href="/static/glossary_en_zh.html" class="reports-link" target="_blank" rel="noopener" data-i18n="link.glossary" data-i18n-title="link.glossaryTitle" title="English–Chinese terms used on dashboard, check-in, and massage menu text">EN ↔ 中文 glossary</a>
-                                <button type="button" class="reports-link reports-link--button" id="availabilityAuditBtn" data-i18n="link.availabilityAudit" data-i18n-title="link.availabilityAuditTitle" title="Compare Square online slots to physical rooms for the selected day">Square vs rooms</button>
-                                <button type="button" class="lan-share-open-btn" id="lanShareOpenBtn" data-i18n="lanShare.menuBtn" data-i18n-title="lanShare.menuTitle" title="Show a QR code and link to open this dashboard on another device on the same Wi‑Fi">Phone / tablet link</button>
-                                <div id="apiStatus" class="api-status"></div>
-                            </div>
-                        </div>
                     </span>
                 </div>
                 <div id="phoneCalendarViewBar" class="phone-calendar-view-bar" hidden>
@@ -213,6 +172,77 @@
             <div id="loadingDateDetail" class="loading-date-detail" hidden></div>
         </div>
 
+        <div class="dashboard-calendar-layout">
+        <aside class="dashboard-desk-panels">
+            <section id="customerRequestsPanel" class="customer-requests-panel" aria-labelledby="customerRequestsTitle" style="display: none;">
+                <div id="customerRequestsBar" class="customer-requests-bar"></div>
+            </section>
+            <div class="dashboard-service-summaries">
+                <section class="dashboard-facial-summary">
+                    <strong class="dashboard-summary-title"><span data-i18n="facial.today">Facials</span> <span aria-hidden="true">😊</span>:</strong>
+                    <div id="facialSummaryBar" class="dashboard-summary-card facial-summary-bar" style="display: none;"></div>
+                </section>
+                <section class="dashboard-room-summaries">
+                    <strong class="dashboard-summary-title" data-i18n="next.roomsTitle">Next available:</strong>
+                    <div class="dashboard-summary-card">
+                        <div id="nextCoupleAvailable" style="display: none;"></div>
+                        <div id="nextAvailable" style="display: none;"></div>
+                    </div>
+                </section>
+            </div>
+        <!-- Check-in panel (left): appointments starting at selected time -->
+        <div id="checkinPanel" class="checkin-checkout-panel checkin-panel">
+            <div class="checkin-checkout-header">
+                <div class="checkin-checkout-header-top">
+                    <span class="checkin-checkout-title" data-i18n="panel.checkins">Check-In</span>
+                    <div class="checkin-checkout-note-lang-toggle" role="group" data-i18n-aria="deskNote.panelPreviewLangAria" aria-label="Language for desk note previews">
+                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="en" data-i18n-title="deskNote.langEnTitle" title="Show desk note previews in English">EN</button>
+                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="zh" data-i18n-title="deskNote.langZhTitle" title="Show desk note previews in Chinese">中文</button>
+                    </div>
+                </div>
+                <div class="checkin-checkout-header-bottom">
+                    <span class="checkin-checkout-time-nav">
+                        <button type="button" class="checkin-checkout-time-arrow" id="checkinTimePrev" data-i18n-title="time.prevTitle" data-i18n-aria="time.prevTitle" title="Previous (30min)" aria-label="Previous time">‹</button>
+                        <select id="checkinTimeSelect" class="checkin-checkout-time-select" data-i18n-title="time.changeTitle" title="Change time"></select>
+                        <button type="button" class="checkin-checkout-time-arrow" id="checkinTimeNext" data-i18n-title="time.nextTitle" data-i18n-aria="time.nextTitle" title="Next (30min)" aria-label="Next time">›</button>
+                        <button type="button" class="checkin-checkout-time-now-btn" id="checkinTimeNow" data-i18n="time.nowBtn" data-i18n-title="time.nowTitle" data-i18n-aria="time.nowTitle" title="Jump to current time (30-minute slot)" aria-label="Jump to current time">Now</button>
+                        <label class="checkin-checkout-time-sync">
+                            <input type="checkbox" id="checkinCheckoutTimeSync" data-i18n-title="time.syncCheckoutTitle" title="When checked, changing the time on Check-In or Check-Out updates both panels." />
+                            <span data-i18n="time.syncCheckout">Sync with checkout</span>
+                        </label>
+                    </span>
+                </div>
+            </div>
+            <div class="checkin-checkout-body">
+                <div id="checkinPanelList" class="checkin-checkout-list"><p class="checkin-checkout-empty" data-i18n="loading">Loading...</p></div>
+            </div>
+        </div>
+        <!-- Checkout panel (right): appointments ending at selected time; tip + masseuse -->
+        <div id="checkoutPanel" class="checkin-checkout-panel checkout-panel">
+            <div class="checkin-checkout-header">
+                <div class="checkin-checkout-header-top">
+                    <span class="checkin-checkout-title" data-i18n="panel.checkouts">Check-Out</span>
+                    <div class="checkin-checkout-note-lang-toggle" role="group" data-i18n-aria="deskNote.panelPreviewLangAria" aria-label="Language for desk note previews">
+                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="en" data-i18n-title="deskNote.langEnTitle" title="Show desk note previews in English">EN</button>
+                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="zh" data-i18n-title="deskNote.langZhTitle" title="Show desk note previews in Chinese">中文</button>
+                    </div>
+                </div>
+                <div class="checkin-checkout-header-bottom">
+                    <span class="checkin-checkout-time-nav">
+                        <button type="button" class="checkin-checkout-time-arrow" id="checkoutTimePrev" data-i18n-title="time.prevTitle" data-i18n-aria="time.prevTitle" title="Previous (30min)" aria-label="Previous time">‹</button>
+                        <select id="checkoutTimeSelect" class="checkin-checkout-time-select" data-i18n-title="time.changeTitle" title="Change time"></select>
+                        <button type="button" class="checkin-checkout-time-arrow" id="checkoutTimeNext" data-i18n-title="time.nextTitle" data-i18n-aria="time.nextTitle" title="Next (30min)" aria-label="Next time">›</button>
+                        <button type="button" class="checkin-checkout-time-now-btn" id="checkoutTimeNow" data-i18n="time.nowBtn" data-i18n-title="time.nowTitle" data-i18n-aria="time.nowTitle" title="Jump to current time (30-minute slot)" aria-label="Jump to current time">Now</button>
+                    </span>
+                </div>
+            </div>
+            <div class="checkin-checkout-body">
+                <div id="checkoutPanelList" class="checkin-checkout-list"><p class="checkin-checkout-empty" data-i18n="loading">Loading...</p></div>
+            </div>
+        </div>
+
+        </aside>
+
         <div id="calendarContainer" class="calendar-container" style="display: none;">
             <div id="calendarFullscreenBar" class="calendar-fullscreen-bar" aria-hidden="true">
                 <span id="calendarFullscreenDateLabel" class="calendar-fullscreen-date"></span>
@@ -225,6 +255,7 @@
                     <button type="button" id="calendarZoomOut" class="calendar-zoom-btn" data-i18n-title="zoom.outTitle" title="Zoom out (see more)">−</button>
                     <span id="calendarZoomValue" class="calendar-zoom-value">100%</span>
                     <button type="button" id="calendarZoomIn" class="calendar-zoom-btn" data-i18n-title="zoom.inTitle" title="Zoom in">+</button>
+                    <button type="button" id="calendarSlotStepToggle" class="capacity-slot-step-toggle"></button>
                     <span class="calendar-zoom-spacer" aria-hidden="true"></span>
                     <button type="button" id="undoRoomBtn" class="calendar-toolbar-action calendar-toolbar-action--undo" style="display: none;" data-i18n="btn.undoRoom" data-i18n-title="btn.undoRoomTitle" title="Undo last room change for this day" onclick="undoRoomChange()">Undo room change</button>
                     <button type="button" id="calendarScreenshotBtn" class="calendar-toolbar-action calendar-toolbar-action--muted" data-i18n="calendarScreenshot.capture" data-i18n-title="calendarScreenshot.captureTitle" title="Save a picture of the whole calendar for the day shown in the date picker">Screenshot day</button>
@@ -237,73 +268,11 @@
                 </div>
             </div>
         </div>
+        </div>
 
         <div id="unassignedContainer" class="unassigned-container" style="display: none;">
             <h2 data-i18n="unassigned.title">⚠️ Unassigned Bookings</h2>
             <div id="unassignedList"></div>
-        </div>
-
-        <!-- Check-in panel (left): appointments starting at selected time -->
-        <div id="checkinPanel" class="checkin-checkout-panel checkin-panel" style="display: none;">
-            <div class="checkin-checkout-header">
-                <div class="checkin-checkout-header-top">
-                    <span class="checkin-checkout-title" data-i18n="panel.checkins">Check-In</span>
-                    <div class="checkin-checkout-note-lang-toggle" role="group" data-i18n-aria="deskNote.panelPreviewLangAria" aria-label="Language for desk note previews">
-                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="en" data-i18n-title="deskNote.langEnTitle" title="Show desk note previews in English">EN</button>
-                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="zh" data-i18n-title="deskNote.langZhTitle" title="Show desk note previews in Chinese">中文</button>
-                    </div>
-                    <button type="button" class="checkin-checkout-minimize" data-i18n-title="panel.minimize" title="Minimize">−</button>
-                    <button type="button" class="checkin-checkout-close" data-i18n-title="panel.close" title="Close">×</button>
-                </div>
-                <div id="checkinStaffPoolStrip" class="checkin-staff-pool-strip" style="display: none;" aria-live="polite">
-                    <div class="checkin-staff-pool-strip-inner"></div>
-                </div>
-                <div class="checkin-checkout-header-bottom">
-                    <span class="checkin-checkout-time-nav">
-                        <button type="button" class="checkin-checkout-time-arrow" id="checkinTimePrev" data-i18n-title="time.prevTitle" data-i18n-aria="time.prevTitle" title="Previous (30 min)" aria-label="Previous time">‹</button>
-                        <select id="checkinTimeSelect" class="checkin-checkout-time-select" data-i18n-title="time.changeTitle" title="Change time"></select>
-                        <button type="button" class="checkin-checkout-time-arrow" id="checkinTimeNext" data-i18n-title="time.nextTitle" data-i18n-aria="time.nextTitle" title="Next (30 min)" aria-label="Next time">›</button>
-                        <button type="button" class="checkin-checkout-time-now-btn" id="checkinTimeNow" data-i18n="time.nowBtn" data-i18n-title="time.nowTitle" data-i18n-aria="time.nowTitle" title="Jump to current time (30-minute slot)" aria-label="Jump to current time">Now</button>
-                        <label class="checkin-checkout-time-sync">
-                            <input type="checkbox" id="checkinCheckoutTimeSync" data-i18n-title="time.syncCheckoutTitle" title="When checked, changing the time on Check-In or Check-Out updates both panels." />
-                            <span data-i18n="time.syncCheckout">Sync with checkout</span>
-                        </label>
-                    </span>
-                </div>
-            </div>
-            <div class="checkin-checkout-body">
-                <div id="checkinPanelList" class="checkin-checkout-list"></div>
-            </div>
-        </div>
-        <!-- Checkout panel (right): appointments ending at selected time; tip + masseuse -->
-        <div id="checkoutPanel" class="checkin-checkout-panel checkout-panel" style="display: none;">
-            <div class="checkin-checkout-header">
-                <div class="checkin-checkout-header-top">
-                    <span class="checkin-checkout-title" data-i18n="panel.checkouts">Check-Out</span>
-                    <div class="checkin-checkout-note-lang-toggle" role="group" data-i18n-aria="deskNote.panelPreviewLangAria" aria-label="Language for desk note previews">
-                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="en" data-i18n-title="deskNote.langEnTitle" title="Show desk note previews in English">EN</button>
-                        <button type="button" class="desk-note-lang-btn" data-desk-note-lang="zh" data-i18n-title="deskNote.langZhTitle" title="Show desk note previews in Chinese">中文</button>
-                    </div>
-                    <button type="button" class="checkin-checkout-minimize" data-i18n-title="panel.minimize" title="Minimize">−</button>
-                    <button type="button" class="checkin-checkout-close" data-i18n-title="panel.close" title="Close">×</button>
-                </div>
-                <div class="checkin-checkout-header-bottom">
-                    <span class="checkin-checkout-time-nav">
-                        <button type="button" class="checkin-checkout-time-arrow" id="checkoutTimePrev" data-i18n-title="time.prevTitle" data-i18n-aria="time.prevTitle" title="Previous (30 min)" aria-label="Previous time">‹</button>
-                        <select id="checkoutTimeSelect" class="checkin-checkout-time-select" data-i18n-title="time.changeTitle" title="Change time"></select>
-                        <button type="button" class="checkin-checkout-time-arrow" id="checkoutTimeNext" data-i18n-title="time.nextTitle" data-i18n-aria="time.nextTitle" title="Next (30 min)" aria-label="Next time">›</button>
-                        <button type="button" class="checkin-checkout-time-now-btn" id="checkoutTimeNow" data-i18n="time.nowBtn" data-i18n-title="time.nowTitle" data-i18n-aria="time.nowTitle" title="Jump to current time (30-minute slot)" aria-label="Jump to current time">Now</button>
-                    </span>
-                    <span class="checkout-google-reviews-import">
-                        <button type="button" id="checkoutGoogleReviewsBtn" class="checkout-google-reviews-btn" data-i18n="checkout.googleReviewsImport" data-i18n-title="checkout.googleReviewsImportTitle" title="Load Google reviews Excel or Takeout zip">★ Reviews</button>
-                        <input type="file" id="checkoutGoogleReviewsFile" accept=".zip,.json,.csv,.html,.htm,.tsv,.xlsx,.xlsm,application/zip,application/json,text/csv,text/html,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden />
-                        <span id="checkoutGoogleReviewsStatus" class="checkout-google-reviews-status" hidden></span>
-                    </span>
-                </div>
-            </div>
-            <div class="checkin-checkout-body">
-                <div id="checkoutPanelList" class="checkin-checkout-list"></div>
-            </div>
         </div>
 
         <div id="appointmentDetailModal" class="appointment-detail-modal" style="display: none;" aria-hidden="true">
@@ -515,7 +484,7 @@
                         <div class="day-layout-unlock-wave-wrap" id="dayLayoutUnlockWaveWrap" hidden>
                             <label class="day-layout-unlock-wave-label" for="dayLayoutUnlockWaveSelect"><span data-i18n="dayLayout.unlockWaveSelectLabel">Remove pins promoted at or after</span></label>
                             <select id="dayLayoutUnlockWaveSelect" class="day-layout-unlock-wave-select"></select>
-                            <p class="day-layout-unlock-hint" data-i18n="dayLayout.unlockWaveHint">Pins from an earlier lock stay pinned. Pick a later time (for example 9:40 AM) to drop only the newest wave, not an earlier one (such as 9:20 AM).</p>
+                            <p class="day-layout-unlock-hint" data-i18n="dayLayout.unlockWaveHint">Pins from an earlier lock stay pinned. Pick a later time (for example 9:40AM) to drop only the newest wave, not an earlier one (such as 9:20AM).</p>
                         </div>
                     </fieldset>
                     <p id="dayLayoutUnlockEmpty" class="day-layout-unlock-empty" hidden data-i18n="dayLayout.unlockEmptyWaves">No layout pins were found for this day. If the calendar still shows locked, try Refresh after closing.</p>
@@ -524,26 +493,6 @@
                         <button type="button" class="today-appointments-pin-btn" id="dayLayoutUnlockCancelBtn" data-i18n="dayLayout.unlockCancel">Cancel</button>
                         <button type="button" class="today-appointments-export-btn" id="dayLayoutUnlockRefreshBtn" hidden data-i18n="dayLayout.unlockRefresh">Refresh calendar</button>
                         <button type="button" class="today-appointments-export-btn" id="dayLayoutUnlockConfirmBtn" data-i18n="dayLayout.unlockConfirm">Unlock</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div id="dayLayoutLockModal" class="today-appointments-modal day-layout-lock-modal" style="display: none;" aria-hidden="true">
-            <div class="today-appointments-backdrop" id="dayLayoutLockBackdrop"></div>
-            <div class="today-appointments-dialog day-layout-lock-dialog" role="dialog" aria-modal="true" aria-labelledby="dayLayoutLockTitle">
-                <div class="today-appointments-header">
-                    <h2 id="dayLayoutLockTitle" class="today-appointments-title" data-i18n="dayLayout.lockModalTitle">Lock from a start time</h2>
-                    <button type="button" class="today-appointments-close" id="dayLayoutLockCloseBtn" data-i18n-title="panel.close" title="Close" aria-label="Close">&times;</button>
-                </div>
-                <div class="day-layout-lock-body">
-                    <p class="day-layout-lock-intro" data-i18n="dayLayout.lockModalIntro">Pin only auto-assigned rooms for appointments whose Square start time is on or after the time you pick. Earlier appointments stay auto-assigned (unpinned) unless you lock the full day.</p>
-                    <label class="day-layout-lock-field" for="dayLayoutLockStartInput"><span data-i18n="dayLayout.lockModalFieldLabel">Appointments starting at or after</span></label>
-                    <input type="datetime-local" id="dayLayoutLockStartInput" class="day-layout-lock-datetime" />
-                    <p class="day-layout-lock-hint" data-i18n="dayLayout.lockModalHint">Uses each booking’s scheduled start from Square. You can still use Unlock → partial unlock to drop only newer pin waves.</p>
-                    <p id="dayLayoutLockError" class="availability-audit-error day-layout-lock-error" hidden></p>
-                    <div class="day-layout-lock-actions">
-                        <button type="button" class="today-appointments-pin-btn" id="dayLayoutLockCancelBtn" data-i18n="dayLayout.lockModalCancel">Cancel</button>
-                        <button type="button" class="today-appointments-export-btn" id="dayLayoutLockConfirmBtn" data-i18n="dayLayout.lockModalConfirm">Lock</button>
                     </div>
                 </div>
             </div>
@@ -712,21 +661,8 @@
         </div>
     </div>
 
-        <div id="zhTranslateBox" class="zh-translate-box" hidden>
-            <div class="zh-translate-box-head">
-                <span class="zh-translate-box-title" data-i18n="zhBox.title">EN ⇄ 中文</span>
-                <button type="button" id="zhTranslateClose" class="zh-translate-close" data-i18n-title="panel.close" title="Close" aria-label="Close">&times;</button>
-            </div>
-            <textarea id="zhTranslateInput" class="zh-translate-input" rows="3" maxlength="500" data-i18n-placeholder="zhBox.placeholder" placeholder="Type here"></textarea>
-            <div id="zhTranslateOut" class="zh-translate-out" aria-live="polite"></div>
-            <div class="zh-translate-actions">
-                <button type="button" id="zhTranslatePlay" class="zh-translate-play" data-i18n-title="zhBox.playTitle" title="Play the translation" aria-label="Play the translation">▶</button>
-                <button type="button" id="zhTranslateCopy" class="zh-translate-copy" data-i18n="zhBox.copy">Copy</button>
-            </div>
-        </div>
-
     <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
-    <script src="/static/i18n.js?v=96"></script>
-    <script src="/static/app.js?v=269"></script>
+    <script src="/static/i18n.js?v=118"></script>
+    <script src="/static/app.js?v=318"></script>
 </body>
 </html>

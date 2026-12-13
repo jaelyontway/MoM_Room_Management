@@ -1025,7 +1025,6 @@ body {
     gap: 4px 8px;
 }
 
-/* Full-width summary stack: requested masseuse, facials, therapist order — then next-room row below */
 .top-bar-row-summaries {
     flex-direction: column;
     align-items: stretch;
@@ -1034,8 +1033,11 @@ body {
     margin-top: 0;
     padding-top: 2px;
 }
+.top-bar-row-summaries:has(#therapistOrderBar[style*="display: none"]) {
+    display: none;
+}
 
-/* Phone: single fold for requested-therapist bar + facial summary (+ next / order). Desktop: no fold UI. */
+/* Keep therapist order collapsible on phones. */
 .mom-phone-summaries-details {
     width: 100%;
     margin: 0;
@@ -1071,60 +1073,10 @@ body {
     }
 }
 
-/* Collapsible wrapper: toggle + requested-masseuse content */
 .customer-requests-panel {
-    width: 100%;
-    max-width: 100%;
-    margin: 0;
-    padding: 0;
-}
-
-.customer-requests-panel-inner {
-    display: flex;
-    align-items: flex-start;
-    gap: 4px;
-    width: 100%;
-}
-
-.customer-requests-toggle {
-    flex-shrink: 0;
-    width: 20px;
-    height: 20px;
-    padding: 0;
-    margin-top: 0;
-    border: 1px solid #90caf9;
-    border-radius: 6px;
-    background: linear-gradient(180deg, #e8f4fc 0%, #d0e8f9 100%);
-    cursor: pointer;
-    font-size: 11px;
-    line-height: 1;
-    color: #0d47a1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
-
-.customer-requests-toggle:hover {
-    background: linear-gradient(180deg, #bbdefb 0%, #90caf9 100%);
-    border-color: #64b5f6;
-    color: #01579b;
-}
-
-.customer-requests-toggle:focus-visible {
-    outline: 2px solid #1976d2;
-    outline-offset: 2px;
-}
-
-.customer-requests-panel.collapsed .customer-requests-bar {
-    display: none !important;
-}
-
-.customer-requests-panel-inner .customer-requests-bar {
-    flex: 1;
-    min-width: 0;
-    width: auto;
-    max-width: none;
+    flex: 0 0 auto;
+    padding: 4px 0;
+    border-bottom: 1px solid #dee2e6;
 }
 
 .header h1 {
@@ -1133,38 +1085,16 @@ body {
     font-size: 18px;
 }
 
-.api-status {
-    padding: 2px 6px;
-    border-radius: 4px;
-    margin: 0;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.2;
-}
-
-.api-status.real-api {
-    background: #d4edda;
-    color: #155724;
-    border: 1px solid #c3e6cb;
-}
-
-.api-status.mock-data {
-    background: #fff3cd;
-    color: #856404;
-    border: 1px solid #ffeaa7;
-}
-
 .controls {
     display: flex;
     gap: 6px;
     align-items: center;
 }
-.controls .scratch-pad-launch-btn,
-.controls .room-photo-import-btn {
+.controls .scratch-pad-launch-btn {
     flex-shrink: 0;
 }
 
-/* EN + report-links toggle stay paired in .controls-trailing-cluster */
+/* Language slot at the end of the toolbar. */
 .controls-trailing-cluster {
     display: inline-flex;
     flex-direction: row;
@@ -1446,33 +1376,13 @@ body {
     background: #0056b3;
 }
 
-/* Gray toggle: Square original masseuse watermark on cards (left of Load) */
-.controls button.square-ori-hint-toggle {
-    background: #e9ecef;
-    color: #6c757d;
-    border: 1px solid #ced4da;
-    font-weight: 600;
-    font-size: 12px;
-    padding: 5px 8px;
-    min-width: 2.25rem;
-}
-.controls button.square-ori-hint-toggle:hover {
-    background: #dee2e6;
-    color: #495057;
-}
-.controls button.square-ori-hint-toggle[aria-pressed="true"] {
-    background: #ced4da;
-    color: #343a40;
-    border-color: #adb5bd;
-}
-
-/* Day layout freeze: compact padlock between ORI and Load (checkbox drives same #dayLayoutFreezeCb) */
+/* Day layout freeze control. */
 .controls .day-layout-freeze-icon-btn {
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 36px;
+    padding-inline: 8px;
     height: 32px;
     margin: 0 2px;
     border-radius: 6px;
@@ -1501,8 +1411,9 @@ body {
     inset: 0;
 }
 .controls .day-layout-freeze-icon {
-    font-size: 15px;
+    font-size: 12px;
     line-height: 1;
+    white-space: nowrap;
     pointer-events: none;
 }
 
@@ -1565,6 +1476,13 @@ body {
     font-size: 13px;
     line-height: 1.2;
 }
+.tracking-sheet-link {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
 .reports-link:hover {
     background: #218838;
     color: white;
@@ -1819,98 +1737,6 @@ table.availability-audit-table tbody tr:nth-child(even) {
     background: #f8f9fa;
 }
 
-/* Reports & tools: toggle + vertical dropdown (avoids horizontal overflow clipping in header). */
-.header-toolbar-links {
-    display: inline-flex;
-    flex-direction: row;
-    flex-wrap: nowrap;
-    align-items: flex-start;
-    gap: 2px;
-    flex-shrink: 0;
-    position: relative;
-    overflow: visible;
-}
-.header-toolbar-links-panel {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-    position: absolute;
-    top: 100%;
-    right: 0;
-    margin-top: 4px;
-    min-width: min(280px, calc(100vw - 20px));
-    max-width: min(320px, calc(100vw - 16px));
-    max-height: min(70vh, 520px);
-    overflow-x: hidden;
-    overflow-y: auto;
-    padding: 8px 10px;
-    background: #fff;
-    border: 1px solid #ced4da;
-    border-radius: 8px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
-    z-index: 120;
-    -webkit-overflow-scrolling: touch;
-}
-.header-toolbar-links-panel.header-toolbar-links-panel--collapsed {
-    display: none !important;
-}
-.header-toolbar-links-panel .reports-link {
-    margin-left: 0;
-    width: 100%;
-    box-sizing: border-box;
-    text-align: left;
-    display: block;
-}
-.header-toolbar-links-panel .api-status {
-    margin-top: 4px;
-    padding-top: 6px;
-    border-top: 1px solid #e9ecef;
-    width: 100%;
-    box-sizing: border-box;
-    text-align: left;
-    font-size: 11px;
-    line-height: 1.35;
-}
-.header-toolbar-links-panel .lan-share-open-btn {
-    margin-left: 0;
-    margin-top: 6px;
-    width: 100%;
-    box-sizing: border-box;
-    text-align: left;
-    display: block;
-    padding: 6px 10px;
-    font-size: 13px;
-    line-height: 1.25;
-    font-family: inherit;
-    cursor: pointer;
-    border-radius: 6px;
-    border: 1px solid #0d6efd;
-    background: #e7f1ff;
-    color: #084298;
-}
-.header-toolbar-links-panel .lan-share-open-btn:hover {
-    background: #cfe2ff;
-    color: #052c65;
-}
-.controls button.header-toolbar-links-toggle {
-    padding: 4px 8px;
-    min-width: 30px;
-    background: #e9ecef;
-    color: #212529;
-    border: 1px solid #adb5bd;
-    font-size: 13px;
-    line-height: 1;
-}
-.controls button.header-toolbar-links-toggle:hover {
-    background: #dee2e6;
-    color: #000;
-}
-.header-toolbar-links-toggle-icon {
-    display: inline-block;
-    font-size: 12px;
-}
-
 .next-available {
     background: #e7f3ff;
     padding: 3px 8px;
@@ -1922,20 +1748,6 @@ table.availability-audit-table tbody tr:nth-child(even) {
     align-items: center;
     gap: 0 6px;
 }
-.next-available-couple {
-    color: #0d47a1;
-    font-weight: 600;
-}
-.next-available-single {
-    color: #1b5e20;
-    font-weight: 600;
-}
-.next-available-sep {
-    color: #78909c;
-    font-weight: 400;
-    user-select: none;
-}
-
 .therapist-order-bar {
     display: flex;
     flex-direction: row;
@@ -2483,76 +2295,47 @@ table.availability-audit-table tbody tr:nth-child(even) {
     line-height: 1.28;
 }
 
-.customer-requests-bar .customer-requests-title {
-    color: #1565c0;
-    flex: 0 0 auto;
-    max-width: 100%;
-    line-height: 1.2;
-    margin: 0;
-    padding: 0;
-    font-size: 12px;
-}
-
 .customer-requests-bar .customer-requests-groups {
-    /*
-     * Column-major packing (grid-auto-flow: column + --cr-rows from JS) so each
-     * column stacks top-to-bottom. Avoids a full row’s height = tallest card
-     * (huge gap under short cards in the same row).
-     */
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    grid-template-rows: repeat(var(--cr-rows, 2), minmax(0, auto));
-    grid-auto-flow: column;
     align-items: start;
-    align-content: start;
-    row-gap: 1px;
-    column-gap: 3px;
-    flex: 1 1 100%;
-    min-width: 0;
+    gap: 3px;
     width: 100%;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 360px) {
     .customer-requests-bar .customer-requests-groups {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
 
-@media (max-width: 420px) {
-    .customer-requests-bar .customer-requests-groups {
-        grid-template-columns: 1fr;
-        grid-template-rows: none;
-        grid-auto-flow: row;
-        grid-auto-rows: auto;
-    }
+.dashboard-summary-card {
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 5px 7px;
+    border: 1px solid #d6dce3;
+    border-radius: 6px;
+    background: #fff;
+    color: #17212b;
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.dashboard-summary-title {
+    display: block;
+    margin-bottom: 3px;
+    color: #17212b;
+    font-size: 15px;
+    font-weight: 700;
 }
 
 .customer-requests-bar .customer-request-group {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 0 4px;
-    min-width: 0;
-    padding: 2px 4px 3px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-    line-height: 1.3;
-    vertical-align: top;
-    box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
-    word-break: break-word;
-    overflow-wrap: anywhere;
-    cursor: default;
-}
-
-/* “May:” on one line; appointments start to the right of the colon, then wrap/stack in the body */
-.customer-requests-bar .customer-request-headline {
-    flex: 0 0 auto;
-    white-space: nowrap;
-    line-height: 1.3;
+    flex-direction: column;
 }
 
 .customer-requests-bar .customer-request-body {
-    flex: 1 1 120px;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -2574,7 +2357,6 @@ table.availability-audit-table tbody tr:nth-child(even) {
 }
 
 .customer-requests-bar .customer-request-current-star {
-    flex: 0 0 auto;
     color: #f59e0b;
     font-size: 1.05em;
     line-height: 1;
@@ -2586,189 +2368,37 @@ table.availability-audit-table tbody tr:nth-child(even) {
     margin-top: 1px;
 }
 
-/* In progress now (star + optional soft highlight) */
-.customer-requests-bar .customer-request-body .customer-request-line--current:not(.customer-request-line--ended) {
-    padding: 1px 4px 1px 2px;
-    border-radius: 4px;
-    background: rgba(245, 158, 11, 0.1);
-    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.28);
-}
-
-/* Ended appointments: muted fill + green accent (matches “past / done” at a glance) */
-.customer-requests-bar .customer-request-body .customer-request-line--ended {
-    padding: 2px 4px 2px 6px;
-    border-radius: 4px;
-    border-left: 3px solid #43a047;
-    background: rgba(46, 125, 50, 0.12);
-    color: #37474f;
-    box-shadow: inset 0 0 0 1px rgba(46, 125, 50, 0.15);
-}
-.customer-requests-bar .customer-request-body .customer-request-line--ended:not(:first-of-type) {
-    margin-top: 2px;
-}
-.customer-requests-bar .customer-request-body .customer-request-line--ended .customer-request-time {
-    color: #1b5e20;
-    font-weight: 700;
-}
-.customer-requests-bar .customer-request-body .customer-request-line--ended .customer-request-customer {
-    color: #455a64;
-}
-
-/* Alternating chips so each masseuse block is easy to scan */
-.customer-requests-bar .customer-request-group--stripe-a {
-    background: linear-gradient(180deg, #e8f4fc 0%, #dff0fb 100%);
-    border-color: #a8d4f0;
-}
-
-.customer-requests-bar .customer-request-group--stripe-b {
-    background: linear-gradient(180deg, #f3f8f0 0%, #eaf5e8 100%);
-    border-color: #b8d9b0;
-}
-
 .customer-requests-bar .customer-request-time {
     font-weight: 700;
-    color: #1a1a2e;
+    white-space: nowrap;
 }
 
-/* Customer name: between body text and time/masseuse emphasis (not as heavy as 700) */
-.customer-requests-bar .customer-request-customer {
-    font-weight: 600;
-    color: #22223a;
-    letter-spacing: 0.01em;
+.dashboard-service-summaries,
+.dashboard-facial-summary,
+.dashboard-room-summaries {
+    display: none;
+    min-width: 0;
+    gap: 6px;
+}
+.dashboard-service-summaries:has([style*="display: block"]),
+.dashboard-facial-summary:has(> .facial-summary-bar[style*="display: block"]),
+.dashboard-room-summaries:has([style*="display: block"]) {
+    display: flex;
+}
+.dashboard-facial-summary {
+    flex: 1 1 60%;
+}
+.dashboard-facial-summary,
+.dashboard-room-summaries {
+    flex-direction: column;
+    gap: 0;
+}
+.dashboard-room-summaries {
+    flex: 1 1 40%;
 }
 
-.customer-requests-bar .customer-request-line .customer-request-sep {
-    color: #888;
-    font-weight: normal;
-    font-size: 11px;
-    padding: 0;
-    margin: 0;
-}
-
-.customer-requests-bar .customer-request-therapist {
-    color: #0d47a1;
-}
-
-/* Per-chip color comes from background/border; keep name text neutral so chips don’t all read “same blue” */
-.customer-requests-bar .customer-request-group--masseuse .customer-request-therapist {
-    color: #1a1a2e;
-}
-
-/* Facials today — its own bordered strip */
-.top-bar-row-summaries .facial-summary-box {
-    width: 100%;
-    max-width: 100%;
-    box-sizing: border-box;
-    margin: 0;
-    padding: 5px 8px 6px;
-    border: 1px solid #90caf9;
-    border-radius: 6px;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(245, 250, 255, 0.9) 100%);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
-
-/* Next couple / single room — separate bordered strip */
-.top-bar-row-summaries .next-room-availability-box {
-    width: 100%;
-    max-width: 100%;
-    box-sizing: border-box;
-    margin: 0;
-    padding: 5px 8px;
-    border: 1px solid #90caf9;
-    border-radius: 6px;
-    background: linear-gradient(180deg, #f5f9ff 0%, #e8f4fc 55%, #dceef9 100%);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-    font-size: 11px;
-    line-height: 1.25;
-}
-
-.facial-summary-emoji {
-    display: inline;
-    margin-right: 1px;
-    font-style: normal;
-}
-
-.facial-summary-bar {
-    font-size: 12px;
-    color: #333;
-    margin: 0;
-    padding: 0;
-    line-height: 1.25;
-}
-
-.facial-summary-bar .facial-summary-customer {
-    font-style: italic;
-    font-weight: inherit;
-    color: inherit;
-}
-
-/* One segment per facial (multi) or single block — matches customer-request “finished” green shading */
-.facial-summary-bar .facial-summary-segment {
-    display: inline-block;
-    vertical-align: baseline;
-    max-width: 100%;
-    box-decoration-break: clone;
-    -webkit-box-decoration-break: clone;
-}
-
-.facial-summary-bar .facial-summary-segment--ended {
-    padding: 2px 4px 2px 6px;
-    margin: 0 1px 1px 0;
-    border-radius: 4px;
-    border-left: 3px solid #43a047;
-    background: rgba(46, 125, 50, 0.12);
-    color: #37474f;
-    box-shadow: inset 0 0 0 1px rgba(46, 125, 50, 0.15);
-}
-
-.facial-summary-bar .facial-summary-segment--ended .facial-time {
-    color: #1b5e20;
-    font-weight: 700;
-}
-
-.facial-summary-bar .facial-summary-segment--ended .facial-type-basic {
-    color: #0d47a1;
-    background: rgba(21, 101, 192, 0.12);
-    border-color: rgba(13, 71, 161, 0.4);
-}
-
-.facial-summary-bar .facial-summary-segment--ended .facial-type-custom {
-    color: #4a148c;
-    background: rgba(106, 27, 154, 0.14);
-    border-color: rgba(74, 20, 140, 0.45);
-}
-
-.facial-summary-bar .facial-time {
-    font-weight: 700;
-    color: #1a1a2e;
-}
-
-/* Basic facial: blue text + light blue pill (same shape as custom; “Facials today” bar). */
-.facial-summary-bar .facial-type-basic {
-    display: inline-block;
-    color: #1565c0;
-    font-weight: 700;
-    line-height: 1.2;
-    padding: 1px 6px 2px;
-    margin: 0 1px;
-    border-radius: 4px;
-    border: 1px solid rgba(21, 101, 192, 0.5);
-    background: linear-gradient(180deg, #e3f2fd 0%, #bbdefb 100%);
-    box-shadow: 0 1px 2px rgba(13, 71, 161, 0.1);
-}
-
-/* Custom facial: high contrast vs basic blue — violet pill so it pops in “Facials today”. */
-.facial-summary-bar .facial-type-custom {
-    display: inline-block;
-    color: #6a1b9a;
-    font-weight: 700;
-    line-height: 1.2;
-    padding: 1px 6px 2px;
-    margin: 0 1px;
-    border-radius: 4px;
-    border: 1px solid rgba(106, 27, 154, 0.55);
-    background: linear-gradient(180deg, #f3e5f5 0%, #e1bee7 100%);
-    box-shadow: 0 1px 2px rgba(74, 20, 140, 0.12);
+.dashboard-service-summaries .dashboard-summary-card strong:not(.dashboard-summary-title) {
+    white-space: nowrap;
 }
 
 .loading {
@@ -2813,6 +2443,31 @@ table.availability-audit-table tbody tr:nth-child(even) {
 .date-nav[aria-busy='true'] .date-nav-btn,
 .date-nav[aria-busy='true'] #dateInput {
     opacity: 0.65;
+}
+
+@media (min-width: 769px) {
+    .dashboard-calendar-layout {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+    }
+    .dashboard-calendar-layout > .calendar-container {
+        flex: 1 1 0;
+        min-width: 0;
+        margin-inline: 0;
+        max-height: calc(100dvh - 108px);
+    }
+    .dashboard-calendar-layout .calendar-scroll-viewport {
+        overscroll-behavior: contain;
+    }
+}
+
+.dashboard-desk-panels {
+    display: flex;
+    flex: 0 0 clamp(300px, 30vw, 440px);
+    flex-direction: column;
+    min-width: 0;
+    gap: 8px;
 }
 
 .calendar-container {
@@ -2888,25 +2543,19 @@ table.availability-audit-table tbody tr:nth-child(even) {
     position: relative;
     --calendar-sticky-toolbar-h: 38px;
 }
-/* Phone list/checkout: hide zoom / undo / fullscreen strip (undo is in ▼ menu). Keep customer count. */
+/* Phone list/checkout: keep the customer count and the undo action. */
 .calendar-scroll-viewport.mom-phone-cal-toolbar-slim .calendar-zoom-bar {
     display: flex !important;
     flex-wrap: nowrap;
     padding: 4px 8px;
 }
-.calendar-scroll-viewport.mom-phone-cal-toolbar-slim .calendar-zoom-bar > :not(.calendar-customer-count) {
+.calendar-scroll-viewport.mom-phone-cal-toolbar-slim .calendar-zoom-bar > :not(.calendar-customer-count):not(.calendar-toolbar-action--undo) {
     display: none !important;
 }
 .calendar-scroll-viewport.mom-phone-cal-toolbar-slim .calendar-customer-count {
     border-right: none;
     margin-right: 0;
     padding-right: 0;
-}
-@media (min-width: 769px) {
-    #todayAppointmentsMenuBtn,
-    #undoRoomMenuBtn {
-        display: none !important;
-    }
 }
 /* Fullscreen: the day is taller than the screen, so this pane is the scroll surface.
    height:0 + flex-grow keeps the pane inside the screen; the grid stays a real box so its height can scroll. */
@@ -3047,7 +2696,7 @@ table.availability-audit-table tbody tr:nth-child(even) {
     box-sizing: border-box;
 }
 
-/* Language toggle (EN / 中文 / 中英) — distinct from gray toolbar buttons */
+/* Language toggle (EN / 中文) — distinct from gray toolbar buttons */
 .lang-toggle-btn {
     font-weight: 700;
     padding: 6px 8px;
@@ -3076,171 +2725,6 @@ table.availability-audit-table tbody tr:nth-child(even) {
 }
 .lang-toggle-btn.lang-mode-zh:hover {
     background: linear-gradient(180deg, #ffcdd2 0%, #ef9a9a 100%);
-}
-.lang-toggle-btn.lang-mode-both {
-    color: #4a148c;
-    background: linear-gradient(135deg, #f3e5f5 0%, #e8eaf6 45%, #fff8e1 100%);
-    border: 2px solid #6a1b9a;
-    box-shadow:
-        0 0 0 1px rgba(255, 255, 255, 0.65) inset,
-        0 0 0 3px #1565c0,
-        0 1px 4px rgba(0, 0, 0, 0.12);
-}
-.lang-toggle-btn.lang-mode-both:hover {
-    filter: brightness(1.03);
-}
-.zh-translate-open-btn {
-    flex-shrink: 0;
-    margin: 0;
-    padding: 4px 8px;
-    font-size: 14px;
-    font-weight: 800;
-    line-height: 1.2;
-    color: #b71c1c;
-    background: #fff5f5;
-    border: 2px solid #e57373;
-    border-radius: 6px;
-    cursor: pointer;
-}
-.zh-translate-open-btn:hover,
-.zh-translate-open-btn[aria-expanded="true"] {
-    background: #ffcdd2;
-    border-color: #c62828;
-}
-.zh-translate-box {
-    position: fixed;
-    z-index: 2600;
-    width: min(280px, calc(100vw - 16px));
-    padding: 8px;
-    background: #fff;
-    border: 2px solid #c62828;
-    border-radius: 8px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
-    box-sizing: border-box;
-}
-.zh-translate-box-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
-}
-.zh-translate-box-title {
-    font-size: 13px;
-    font-weight: 800;
-    color: #b71c1c;
-}
-.zh-translate-close {
-    width: 24px;
-    height: 22px;
-    padding: 0;
-    border: 1px solid #e0e0e0;
-    border-radius: 4px;
-    background: #fff;
-    font-size: 16px;
-    line-height: 1;
-    cursor: pointer;
-    color: #555;
-}
-.zh-translate-input {
-    display: block;
-    width: 100%;
-    box-sizing: border-box;
-    margin: 0 0 6px;
-    padding: 6px 8px;
-    font-size: 13px;
-    line-height: 1.35;
-    border: 1px solid #ced4da;
-    border-radius: 6px;
-    resize: vertical;
-    font-family: inherit;
-}
-.zh-translate-out {
-    min-height: 3.2em;
-    margin: 0 0 6px;
-    padding: 6px 8px;
-    font-size: 16px;
-    font-weight: 700;
-    line-height: 1.4;
-    color: #1a1a1a;
-    background: #fff8f8;
-    border: 1px solid #ffcdd2;
-    border-radius: 6px;
-    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-    white-space: pre-wrap;
-    word-break: break-word;
-}
-.zh-translate-out.zh-translate-out--muted {
-    font-size: 12px;
-    font-weight: 600;
-    color: #6c757d;
-}
-.zh-translate-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-}
-.zh-translate-play {
-    width: 28px;
-    height: 26px;
-    padding: 0;
-    font-size: 13px;
-    line-height: 1;
-    color: #b71c1c;
-    background: #fff;
-    border: 1px solid #e57373;
-    border-radius: 4px;
-    cursor: pointer;
-}
-.zh-translate-play:hover,
-.zh-translate-play.zh-translate-play--on {
-    background: #ffebee;
-}
-.zh-translate-copy {
-    padding: 3px 10px;
-    font-size: 12px;
-    font-weight: 700;
-    color: #b71c1c;
-    background: #fff;
-    border: 1px solid #e57373;
-    border-radius: 4px;
-    cursor: pointer;
-}
-.zh-translate-copy:hover {
-    background: #ffebee;
-}
-
-/* Check-in / Checkout side panels */
-/* Header: Check-In / Check-Out — centered column, soft gradient */
-button.checkin-checkout-btn {
-    padding: 6px 14px;
-    min-width: 7.5em;
-    background: linear-gradient(180deg, #fffef8 0%, #fff3d6 35%, #ffe9a8 72%, #ffd966 100%);
-    color: #3d3310;
-    font-weight: 700;
-    font-size: 13px;
-    border: 1px solid rgba(200, 170, 90, 0.55);
-    border-radius: 10px;
-    text-align: center;
-    line-height: 1.25;
-    cursor: pointer;
-    box-shadow:
-        0 1px 2px rgba(0, 0, 0, 0.07),
-        inset 0 1px 0 rgba(255, 255, 255, 0.85);
-    text-decoration: none;
-    transition: background 0.2s, box-shadow 0.2s, border-color 0.2s;
-}
-button.checkin-checkout-btn:hover {
-    background: linear-gradient(180deg, #ffffff 0%, #fff8e8 38%, #ffecb3 75%, #ffca28 100%);
-    color: #2a2208;
-    border-color: rgba(180, 150, 70, 0.65);
-    box-shadow:
-        0 2px 6px rgba(0, 0, 0, 0.1),
-        inset 0 1px 0 rgba(255, 255, 255, 0.95);
-    text-decoration: none;
-}
-button.checkin-checkout-btn:active {
-    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.08);
 }
 button.scratch-pad-launch-btn {
     padding: 6px 12px;
@@ -3385,56 +2869,25 @@ button.room-photo-import-btn[aria-expanded="true"] {
     font-family: inherit;
     font-size: 12px;
 }
-.checkin-checkout-label--mobile {
-    display: none;
-}
-
 .checkin-checkout-panel {
-    position: fixed;
-    top: 80px;
-    width: 440px;
-    max-width: calc(100vw - 40px);
-    max-height: calc(100vh - 120px);
+    width: 100%;
+    max-height: max(230px, calc((100dvh - 116px) / 2));
+    flex: 0 0 auto;
     background: #fff;
     border: 2px solid #3d4550;
     border-radius: 8px;
-    box-shadow:
-        0 4px 20px rgba(0, 0, 0, 0.22),
-        0 0 0 1px rgba(0, 0, 0, 0.06);
-    z-index: 2000;
     display: flex;
     flex-direction: column;
     overflow: hidden;
 }
-.checkin-panel {
-    left: 12px;
-}
-.checkout-panel {
-    right: 12px;
-    width: 340px;
-}
-.checkin-checkout-panel.minimized {
-    max-height: none;
-    height: auto;
-}
-.checkin-checkout-panel.minimized .checkin-checkout-body {
-    display: none;
-}
-
 .checkin-checkout-header {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 10px;
+    gap: 4px;
+    padding: 5px 8px;
     background: #ffeb3b;
     border-bottom: 1px solid #f9a825;
     flex-shrink: 0;
-    touch-action: none;
-    cursor: grab;
-}
-.checkin-checkout-header.checkin-checkout-header--dragging {
-    cursor: grabbing;
-    user-select: none;
 }
 .checkin-checkout-header button,
 .checkin-checkout-header select,
@@ -3448,7 +2901,7 @@ button.room-photo-import-btn[aria-expanded="true"] {
 .checkin-checkout-header-top {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
 }
 .checkin-staff-pool-strip {
     width: 100%;
@@ -3481,12 +2934,12 @@ button.room-photo-import-btn[aria-expanded="true"] {
 .checkin-checkout-header-bottom {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 5px 8px;
     flex-wrap: wrap;
 }
 .checkin-checkout-title {
     font-weight: 700;
-    font-size: 18px;
+    font-size: 16px;
     flex: 1;
     min-width: 0;
     color: #000;
@@ -3545,9 +2998,9 @@ button.room-photo-import-btn[aria-expanded="true"] {
     border-color: #adb5bd;
 }
 .checkin-checkout-time-select {
-    min-width: 100px;
-    padding: 6px 8px;
-    font-size: 16px;
+    min-width: 88px;
+    padding: 4px 6px;
+    font-size: 14px;
     font-weight: 700;
     border: 1px solid #ced4da;
     border-radius: 4px;
@@ -3596,29 +3049,9 @@ button.room-photo-import-btn[aria-expanded="true"] {
     cursor: pointer;
     flex-shrink: 0;
 }
-.checkin-checkout-minimize,
-.checkin-checkout-close {
-    width: 28px;
-    height: 26px;
-    padding: 0;
-    border: 1px solid #dee2e6;
-    border-radius: 4px;
-    background: #fff;
-    font-size: 16px;
-    line-height: 1;
-    cursor: pointer;
-    color: #495057;
-    flex-shrink: 0;
-}
-.checkin-checkout-minimize:hover,
-.checkin-checkout-close:hover {
-    background: #e9ecef;
-    border-color: #adb5bd;
-}
-
 .checkin-checkout-body {
     overflow-y: auto;
-    padding: 8px;
+    padding: 5px;
     flex: 1;
     min-height: 0;
 }
@@ -3626,13 +3059,13 @@ button.room-photo-import-btn[aria-expanded="true"] {
 .checkin-checkout-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
 }
 
 .checkin-checkout-row {
     display: grid;
-    gap: 6px;
-    padding: 8px;
+    gap: 4px;
+    padding: 5px 6px;
     background: #f8f9fa;
     border: 1px solid #e9ecef;
     border-radius: 6px;
@@ -6107,18 +5540,18 @@ button.room-photo-import-btn[aria-expanded="true"] {
 .calendar-grid {
     display: grid;
     position: relative; /* so grid children resolve offsetTop vs grid; avoids wrong current-time Y when offsetParent chains past the grid */
-    /* Staff + Rooms + Appts/capacity + Time (80px) + therapists — sidebar widths set in JS */
-    grid-template-columns: var(--calendar-staff-col-width, 52px) var(--calendar-rooms-col-width, 120px) var(--calendar-cap-col-width, 168px) 80px repeat(var(--num-therapists), 1fr) var(--calendar-time-right-col-width, 52px);
+    /* Left Time column, appointment columns and right Time column. */
+    grid-template-columns: 80px repeat(var(--num-therapists), 1fr) var(--calendar-time-right-col-width, 52px);
     grid-auto-flow: row;
     gap: 1px;
     background: #fff;
     border: 1px solid #dee2e6;
-    min-width: 1072px;
+    min-width: 760px;
     --calendar-slot-height: 30px;
     --calendar-staff-col-width: 52px;
     --calendar-rooms-col-width: 120px;
     --calendar-cap-col-width: 168px;
-    --calendar-time-sticky-left: 340px;
+    --calendar-time-sticky-left: 0px;
     --calendar-time-right-col-width: 52px;
     /* Framed sidebar columns */
     --calendar-staff-zone-edge: #4a4a6a;
@@ -6127,7 +5560,10 @@ button.room-photo-import-btn[aria-expanded="true"] {
     --calendar-zones-divider: #90a4ae;
 }
 .calendar-grid.calendar-has-right-section {
-    grid-template-columns: var(--calendar-staff-col-width, 52px) var(--calendar-rooms-col-width, 120px) var(--calendar-cap-col-width, 168px) 80px repeat(var(--num-main-therapists), 1fr) 48px repeat(var(--num-right-therapists), 1fr) var(--calendar-time-right-col-width, 52px);
+    grid-template-columns: 80px repeat(var(--num-main-therapists), 1fr) 48px repeat(var(--num-right-therapists), 1fr) var(--calendar-time-right-col-width, 52px);
+}
+.calendar-grid.calendar-has-right-section[data-right-collapsed="1"] {
+    grid-template-columns: 80px repeat(var(--num-main-therapists), 1fr) 48px var(--calendar-time-right-col-width, 52px);
 }
 
 /* Room view: extra top row — "Single rooms" | "Couples" | "Unassigned" above Rm headers */
@@ -6135,13 +5571,13 @@ button.room-photo-import-btn[aria-expanded="true"] {
     --room-superheader-row-height: 44px;
     --num-room-cols: 8;
     /* Rooms, then the right Time column, then Unassigned */
-    grid-template-columns: var(--calendar-staff-col-width, 52px) var(--calendar-rooms-col-width, 120px) var(--calendar-cap-col-width, 168px) 80px repeat(var(--num-room-cols), 1fr) var(--calendar-time-right-col-width, 52px) minmax(120px, 1fr);
+    grid-template-columns: 80px repeat(var(--num-room-cols), 1fr) var(--calendar-time-right-col-width, 52px) minmax(120px, 1fr);
 }
 .calendar-grid.calendar-by-room.calendar-no-unassigned-col {
-    grid-template-columns: var(--calendar-staff-col-width, 52px) var(--calendar-rooms-col-width, 120px) var(--calendar-cap-col-width, 168px) 80px repeat(var(--num-room-cols), 1fr) var(--calendar-time-right-col-width, 52px);
+    grid-template-columns: 80px repeat(var(--num-room-cols), 1fr) var(--calendar-time-right-col-width, 52px);
 }
 .calendar-grid.calendar-by-room .room-superheader-corner {
-    grid-column: 1 / span 4;
+    grid-column: 1;
     box-sizing: border-box;
     min-height: var(--room-superheader-row-height);
     background: #495057;
@@ -6618,22 +6054,22 @@ button.room-photo-import-btn[aria-expanded="true"] {
     letter-spacing: 0.02em;
     color: #fff;
 }
-.capacity-slot-step-toggle {
+.calendar-zoom-bar .capacity-slot-step-toggle {
     flex-shrink: 0;
     margin: 0;
-    padding: 2px 6px;
-    border: 1px solid rgba(255, 255, 255, 0.45);
+    padding: 3px 7px;
+    border: 1px solid #a9b7c6;
     border-radius: 4px;
-    background: rgba(255, 255, 255, 0.12);
-    color: #fff;
-    font-size: 9px;
+    background: #fff;
+    color: #27445c;
+    font-size: 12px;
     font-weight: 800;
     line-height: 1.2;
     cursor: pointer;
     white-space: nowrap;
 }
-.capacity-slot-step-toggle:hover {
-    background: rgba(255, 255, 255, 0.22);
+.calendar-zoom-bar .capacity-slot-step-toggle:hover {
+    background: #edf4f9;
 }
 .capacity-slot-step-toggle[aria-pressed="true"] {
     background: rgba(100, 181, 246, 0.35);
@@ -7290,7 +6726,7 @@ button.room-photo-import-btn[aria-expanded="true"] {
     position: absolute;
     grid-column: 1 / -1;
     grid-row: 1;
-    left: calc(var(--calendar-staff-col-width, 52px) + var(--calendar-rooms-col-width, 120px) + var(--calendar-cap-col-width, 168px) + 80px);
+    left: 80px;
     right: var(--calendar-time-right-col-width, 52px);
     height: 0;
     border-top: 2px solid rgba(13, 71, 161, 0.82);
@@ -7390,7 +6826,6 @@ button.room-photo-import-btn[aria-expanded="true"] {
     font-weight: 800;
 }
 .time-slot-mer {
-    margin-left: 4px;
     font-size: 8px;
     font-weight: 800;
     letter-spacing: 0.06em;
@@ -7585,13 +7020,28 @@ button.room-photo-import-btn[aria-expanded="true"] {
 }
 /* Headline + top-right meta only — no time row / SRM / tip / luxury (see CALENDAR_CARD_MINIMAL in app.js) */
 .appointment-block.appointment-block-minimal {
-    padding: 5px 6px 6px;
+    padding: 3px 5px;
 }
-.appointment-block-fit {
+.appointment-block-content {
     display: block;
     width: 100%;
     box-sizing: border-box;
-    transform-origin: top left;
+}
+.appointment-facial-watermark {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    z-index: -1;
+    color: #0d47a1;
+    opacity: 0.38;
+    pointer-events: none;
+}
+.appointment-block:has(> .appointment-facial-watermark) {
+    isolation: isolate;
+}
+.appointment-facial-watermark + .appointment-block-content .appointment-package-summary {
+    background: rgba(245, 251, 255, 0.7);
 }
 .appointment-block.appointment-block-minimal .appointment-headline {
     margin-bottom: 0;
@@ -7699,16 +7149,11 @@ button.room-photo-import-btn[aria-expanded="true"] {
     z-index: 22;
 }
 
-/* Single appointment styling */
-.appointment-block.single {
+/* Shared calendar color for single and couple appointments. */
+.appointment-block.single,
+.appointment-block.couple {
     background: #e7f3ff;
     border: 3px solid #0d47a1;
-}
-
-/* Couple appointment styling */
-.appointment-block.couple {
-    background: #ffe4f1;
-    border: 3px solid #d45284;
 }
 
 /* Unassigned appointment styling */
@@ -7869,7 +7314,6 @@ button.room-photo-import-btn[aria-expanded="true"] {
     white-space: nowrap;
 }
 .appointment-start-compact .time-slot-mer {
-    margin-left: 3px;
     font-size: 8px;
     font-weight: 600;
     color: #1d4ed8;
@@ -7981,29 +7425,6 @@ button.room-photo-import-btn[aria-expanded="true"] {
     border: 1px solid #ffa000;
 }
 
-.appointment-new-badge {
-    font-size: 9px;
-    font-weight: 700;
-    color: #b8860b;
-    background: rgba(255, 255, 255, 0.9);
-    padding: 2px 5px;
-    border-radius: 3px;
-    letter-spacing: 0.5px;
-}
-
-/* Manager placed booking while calendar showed room unavailable (Rm 0/2 striping, etc.) */
-.appointment-room-override-badge {
-    font-size: 8px;
-    font-weight: 800;
-    color: #fff;
-    background: linear-gradient(180deg, #7b1fa2 0%, #4a148c 100%);
-    padding: 2px 5px;
-    border-radius: 3px;
-    letter-spacing: 0.4px;
-    border: 1px solid rgba(255, 255, 255, 0.35);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
-}
-
 /* Back walking: needs Rm 1/3/4 ceiling bars — warn if unassigned or wrong room */
 .appointment-back-walk-badge {
     font-size: 8px;
@@ -8056,6 +7477,197 @@ button.room-photo-import-btn[aria-expanded="true"] {
     grid-template-columns: minmax(0, 1fr) minmax(0, min(40%, 8.25rem));
     align-items: start;
     column-gap: 4px;
+}
+.appointment-block.by-room-block.appointment-block-minimal .appointment-headline--inline-meta {
+    display: block;
+}
+.appointment-inline-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px;
+    margin: 1px 0;
+    color: #34465a;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+.appointment-inline-meta-part {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: baseline;
+    gap: 2px;
+}
+.appointment-inline-start {
+    color: #1d4ed8;
+}
+.appointment-inline-room {
+    color: #17212b;
+}
+.appointment-package-summary {
+    display: grid;
+    gap: 2px;
+    width: 100%;
+    min-width: 0;
+    margin: 2px 0;
+    padding: 2px 4px;
+    box-sizing: border-box;
+    border: 1px solid #b5d2e6;
+    border-radius: 4px;
+    background: #f5fbff;
+    color: #17364f;
+    font: 11px/1.2 system-ui, sans-serif;
+    text-align: left;
+}
+.appointment-package-edit {
+    cursor: pointer;
+}
+.appointment-package-edit:hover,
+.appointment-package-edit:focus-visible {
+    border-color: #126197;
+    background: #e5f5ff;
+}
+.appointment-package-segment strong {
+    white-space: nowrap;
+}
+.appointment-package-segment abbr {
+    text-decoration: none;
+}
+.calendar-package-layout-panel {
+    position: fixed;
+    z-index: 2300;
+    width: min(310px, calc(100vw - 16px));
+    max-height: calc(100dvh - 16px);
+    box-sizing: border-box;
+    overflow-y: auto;
+    padding: 10px;
+    border: 1px solid #b0c2d1;
+    border-radius: 8px;
+    background: white;
+    color: #17212b;
+    box-shadow: 0 8px 22px #152b4260;
+    font-size: 13px;
+}
+.calendar-package-layout-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+.calendar-package-layout-title button {
+    padding: 2px 8px;
+    border: 1px solid #cbd5df;
+    border-radius: 4px;
+    background: #f8fafc;
+    color: inherit;
+    cursor: pointer;
+}
+.calendar-package-layout-panel fieldset {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+.calendar-package-layout-panel label {
+    display: grid;
+    grid-template-columns: minmax(85px, 1fr) minmax(105px, 1fr);
+    align-items: center;
+    gap: 6px;
+}
+.calendar-package-layout-panel select {
+    width: 100%;
+    min-width: 0;
+    padding: 4px;
+    font: inherit;
+}
+.calendar-package-layout-status {
+    min-height: 1.3em;
+    margin-top: 4px;
+}
+.appointment-quick-room {
+    field-sizing: content;
+    flex: 0 0 auto;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+    pointer-events: auto;
+}
+.appointment-quick-room:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 1px;
+}
+.appointment-quick-room:disabled {
+    cursor: wait;
+}
+.controls .day-layout-freeze-icon-btn[hidden] {
+    display: none;
+}
+.appointment-room-lock-toggle {
+    border: 0;
+    border-radius: 3px;
+    padding: 0 2px;
+    background: transparent;
+    font: inherit;
+    line-height: 1.2;
+    cursor: pointer;
+}
+.appointment-room-lock-toggle:hover,
+.appointment-room-lock-toggle:focus-visible {
+    background: #dbeafe;
+}
+.appointment-room-lock-toggle:disabled {
+    cursor: wait;
+}
+.room-lock-mode-btn {
+    padding: 6px 10px;
+    border: 1px solid #1d4ed8;
+    border-radius: 5px;
+    background: #fff;
+    color: #1d4ed8;
+    font-weight: 700;
+    cursor: pointer;
+}
+.room-lock-mode-btn[aria-pressed="true"] {
+    background: #1d4ed8;
+    color: #fff;
+}
+.room-lock-mode-status {
+    color: #1e3a8a;
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+.appointment-room-lock-checkbox {
+    display: none;
+}
+.room-lock-selection-active .appointment-top-room-lock,
+.appointment-top-room-lock[hidden] {
+    display: none;
+}
+.room-lock-selection-active .appointment-room-lock-checkbox {
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    margin: 0 2px;
+    vertical-align: middle;
+    accent-color: #1d4ed8;
+    cursor: pointer;
+}
+.room-lock-selection-active .appointment-room-lock-selectable {
+    cursor: pointer;
+}
+.room-lock-selection-active .appointment-room-lock-selectable:is(:hover, :focus-within) {
+    box-shadow: inset 0 0 0 2px #2563eb;
+}
+.room-lock-selection-active .appointment-room-lock-selectable :is(input:not(.appointment-room-lock-checkbox), select) {
+    pointer-events: none;
 }
 .appointment-block.by-room-block.appointment-block-minimal .appointment-headline--float-meta .appointment-calendar-top-right {
     float: none;
@@ -8119,16 +7731,10 @@ button.room-photo-import-btn[aria-expanded="true"] {
     margin-top: 2px;
     gap: 3px;
 }
-/* Minimal: 📞 under masseuse row */
-.appointment-calendar-top-right .appointment-calendar-us-phone-row {
-    display: flex;
-    justify-content: flex-end;
-    width: 100%;
-    margin-top: 2px;
-    line-height: 1;
-}
-.appointment-calendar-top-right .appointment-calendar-us-phone-row .appointment-booked-by-us {
-    font-size: 12px;
+.appointment-block.appointment-block-minimal .appointment-priority-requests {
+    flex-flow: row wrap;
+    margin: 0 0 2px;
+    min-width: 0;
 }
 /* Name tags under time/Rm: inline style only supplies HSL fill + border; typography lives here so text fits inside the pill */
 .appointment-booked-by-name-chip,
@@ -8178,6 +7784,11 @@ button.room-photo-import-btn[aria-expanded="true"] {
     overflow: visible;
     box-sizing: border-box;
 }
+.appointment-block.appointment-block-minimal .appointment-priority-requests .appointment-calendar-masseuse-intent {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
 
 .appointment-calendar-masseuse-staff {
     display: inline-block;
@@ -8215,8 +7826,8 @@ button.room-photo-import-btn[aria-expanded="true"] {
     overflow-wrap: anywhere;
     word-break: break-word;
 }
-.appointment-headline--float-meta .appointment-headline-service-facial {
-    display: inline !important;
+.appointment-block.by-room-block .appointment-headline--inline-meta .appointment-headline-service {
+    margin-left: 0;
 }
 .appointment-headline--float-meta .appointment-badge {
     vertical-align: middle;
@@ -8440,17 +8051,6 @@ button.room-photo-import-btn[aria-expanded="true"] {
     margin-top: 0;
 }
 
-/* Any service containing "Facial" (e.g. Basic Facial) – easy to spot on calendar */
-.appointment-headline-service-facial,
-.appointment-block.by-room-block .appointment-headline-service-facial {
-    color: #0d47a1 !important;
-    font-weight: 700 !important;
-    background: rgba(25, 118, 210, 0.12);
-    padding: 1px 5px;
-    border-radius: 4px;
-    display: inline-block;
-}
-
 /* 3 Senses and Luxury badges – stand out on calendar */
 .appointment-badge {
     display: inline-block;
@@ -8569,23 +8169,6 @@ button.room-photo-import-btn[aria-expanded="true"] {
     cursor: default;
 }
 
-/* Facial appointments — sheet mask, bottom center of card */
-.appointment-block.appointment-has-facial-mask {
-    padding-bottom: 50px;
-}
-.appointment-block.appointment-block-minimal.appointment-has-facial-mask {
-    padding-bottom: 52px;
-}
-.appointment-facial-mask-wrap {
-    position: absolute;
-    left: 50%;
-    bottom: 4px;
-    transform: translateX(-50%);
-    z-index: 4;
-    pointer-events: none;
-    color: #0d47a1;
-    line-height: 0;
-}
 .appointment-block .calendar-facial-mask-svg {
     width: 58px;
     max-width: min(58px, calc(100% - 8px));
@@ -8836,11 +8419,44 @@ button.room-photo-import-btn[aria-expanded="true"] {
 .appointment-block .tip-input { width: 38px; font-size: 10px; padding: 2px 4px; box-sizing: border-box; }
 .unlock-past-btn { margin-top: 4px; font-size: 10px; padding: 2px 6px; cursor: pointer; background: #ffc107; border: 1px solid #ccc; border-radius: 3px; }
 
-/* Prepayment badge: visible box (e.g. $190.00 prepayment) */
-.appointment-prepayment-badge {
+.appointment-payment-status {
     position: absolute;
-    top: 4px;
-    right: 8px;
+    top: 3px;
+    right: 5px;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+.appointment-top-room-lock {
+    font-size: 10px;
+    line-height: 1.2;
+}
+.appointment-paid-badge {
+    display: inline-block;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: #d4edda;
+    color: #155724;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+.appointment-paid-badge[hidden],
+.appointment-payment-status:has(.appointment-paid-badge:not([hidden])) .appointment-prepayment-badge {
+    display: none;
+}
+.appointment-block:has(.appointment-paid-badge:not([hidden])) .appointment-headline-main > :first-child {
+    padding-inline-end: 48px;
+}
+body:not(.room-lock-selection-active) .appointment-block:has(.appointment-top-room-lock:not([hidden])) .appointment-headline-main > :first-child {
+    padding-inline-end: 19px;
+}
+body:not(.room-lock-selection-active) .appointment-block:has(.appointment-top-room-lock:not([hidden]) + .appointment-paid-badge:not([hidden])) .appointment-headline-main > :first-child {
+    padding-inline-end: 66px;
+}
+.appointment-prepayment-badge {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -9898,15 +9514,7 @@ body {
         justify-content: flex-start;
         width: auto;
     }
-    .checkin-checkout-label--desktop {
-        display: none;
-    }
-    .checkin-checkout-label--mobile {
-        display: inline;
-    }
-    .header-center-cluster .checkin-checkout-btn,
-    .controls .scratch-pad-launch-btn,
-    .controls .room-photo-import-btn {
+    .controls .scratch-pad-launch-btn {
         min-height: 0;
         padding: 6px 10px;
         font-size: 12px;
@@ -9945,21 +9553,6 @@ body {
         display: block;
         margin-bottom: 0;
     }
-    /* Refresh: save vertical space; Load refetches the day. Small ORI stays for Square hint toggle. */
-    #refreshBtn {
-        display: none !important;
-    }
-    #squareOriHintToggle {
-        display: inline-flex !important;
-        align-items: center;
-        justify-content: center;
-        min-height: 30px !important;
-        padding: 4px 8px !important;
-        font-size: 11px !important;
-        font-weight: 600;
-        line-height: 1.1;
-    }
-    #loadBtn,
     #viewToggleBtn {
         min-height: 36px;
         padding: 6px 10px;
@@ -9990,25 +9583,16 @@ body {
     .date-day-of-week {
         font-size: 14px;
     }
-    .controls button:not(#loadBtn):not(#viewToggleBtn):not(#squareOriHintToggle),
+    .controls button:not(#viewToggleBtn),
     .reports-link {
         min-height: 40px;
         padding: 8px 12px;
         font-size: 14px;
     }
-    .controls button.header-toolbar-links-toggle {
-        min-height: 36px;
-        min-width: 36px;
-        padding: 6px 8px;
-    }
     .view-toggle-combined {
         min-height: 36px;
         padding: 5px 10px;
         font-size: 12px;
-    }
-    #apiStatus {
-        text-align: center;
-        font-size: 11px;
     }
     /* Day actions: keep list + lock; hide secondary lock-from-time (still in desktop header). */
     #dayLayoutLockFromTimeBtn {
@@ -10042,10 +9626,6 @@ body {
     .date-calendar-icon-btn {
         width: 40px;
         height: 36px;
-    }
-    /* Phone: day list opens from ▼ menu only (see #todayAppointmentsMenuBtn). */
-    #todayAppointmentsListBtn {
-        display: none !important;
     }
     /* Calendar toolbar: screenshots rarely needed on phone. */
     #calendarScreenshotBtn,
@@ -10161,15 +9741,6 @@ body {
     }
     .mom-phone-summaries-details:not([open]) .mom-phone-summaries-chevron {
         transform: rotate(-90deg);
-    }
-    #customerRequestsToggle {
-        display: none !important;
-    }
-    .customer-requests-panel-inner {
-        gap: 0;
-    }
-    .customer-requests-panel.collapsed .customer-requests-bar {
-        display: flex !important;
     }
     .therapist-order-bar {
         overflow-x: auto;
@@ -10779,4 +10350,25 @@ body {
     color: #0f766e;
     background: #ecfeff;
     border: 2px solid #99f6e4;
+}
+
+.appointment-block.appointment-room-overlap {
+    outline: 3px solid #b91c1c;
+    outline-offset: -3px;
+}
+
+.appointment-room-overlap-label {
+    position: absolute;
+    z-index: 5;
+    right: 4px;
+    bottom: 4px;
+    max-width: calc(100% - 8px);
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: #b91c1c;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.3;
+    pointer-events: none;
 }

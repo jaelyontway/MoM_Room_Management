@@ -291,10 +291,10 @@
 
         function formatHrsMins(totalMin) {
             const m = Math.max(0, Math.round(Number(totalMin) || 0));
-            if (m < 60) return m + ' min';
+            if (m < 60) return m + 'min';
             const h = Math.floor(m / 60);
             const r = m % 60;
-            return r ? h + 'h ' + r + 'm' : h + 'h';
+            return r ? h + 'h' + r + 'm' : h + 'h';
         }
 
         async function fetchRange(start, end, refreshPast) {

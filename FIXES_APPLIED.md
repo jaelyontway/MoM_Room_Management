@@ -53,13 +53,13 @@
 
 ### 团队成员仍然不完整
 1. 检查服务器日志，看是否有错误
-2. 运行: `python test_fixes.py`
+2. 运行: `python -m tools.diagnostics.inspect_day_assignments`
 3. 确认所有27个员工都被获取
 
 ### 预约仍然不完整
 1. 检查预约是否在其他日期
 2. 在 Square Dashboard 中确认预约的日期和时间
-3. 运行: `python diagnose_missing_appointments.py`
+3. 运行: `python -m tools.diagnostics.square.diagnose_missing_appointments`
 4. 检查预约是否被取消（取消的预约会被过滤）
 
 ## 📝 技术细节

@@ -1,5 +1,7 @@
 # 服务器状态总结
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 当前情况
 - ✅ 代码中 `/api/status` 路由已正确定义（第80行）
 - ✅ Square API 配置正确（已验证）
@@ -18,7 +20,7 @@
 
 1. **停止所有服务器**
    ```powershell
-   Get-Process python | Stop-Process -Force
+   # Press Ctrl+C in this Dashboard's server terminal.
    ```
 
 2. **删除所有缓存**
@@ -29,7 +31,7 @@
 
 3. **验证代码**
    ```bash
-   python check_routes.py
+   python -m tools.diagnostics.check_routes
    ```
    应该看到 `/api/status` 在列表中
 
@@ -41,7 +43,7 @@
 
 5. **测试**
    ```bash
-   python test_status_final.py
+   python -m tools.diagnostics.dashboard_status
    ```
 
 ### 方法 2: 使用不同的端口
@@ -68,13 +70,13 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-reload
 
 1. 检查路由：
    ```bash
-   python check_server_routes.py
+   python -m tools.diagnostics.check_server_routes
    ```
    应该看到 `/api/status`
 
 2. 测试端点：
    ```bash
-   python test_status_final.py
+   python -m tools.diagnostics.dashboard_status
    ```
    应该返回 200 和 JSON 响应
 

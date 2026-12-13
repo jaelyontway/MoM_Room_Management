@@ -1,18 +1,15 @@
 /**
- * Dashboard UI language: English, 中文, or bilingual (English + 中文).
+ * Dashboard UI language: English or 中文.
  * Cycles with #langToggleBtn. Preference saved in localStorage.
  */
 (function () {
     'use strict';
 
     const STORAGE_KEY = 'mom_ui_lang_mode';
-    /** @type {'en'|'zh'|'both'} */
-    const MODES = ['en', 'zh', 'both'];
-
     function getMode() {
         try {
             const v = localStorage.getItem(STORAGE_KEY);
-            if (v === 'zh' || v === 'both' || v === 'en') return v;
+            if (v === 'zh' || v === 'en') return v;
         } catch (e) {}
         return 'en';
     }
@@ -24,8 +21,7 @@
     }
 
     function cycleMode() {
-        const i = MODES.indexOf(getMode());
-        const next = MODES[(i + 1) % MODES.length];
+        const next = getMode() === 'en' ? 'zh' : 'en';
         setMode(next);
         return next;
     }
@@ -35,11 +31,6 @@
         if (!row) return '';
         const mode = getMode();
         if (mode === 'zh') return row.zh || row.en;
-        if (mode === 'both') {
-            const z = row.zh || '';
-            if (!z || z === row.en) return row.en;
-            return row.en + ' \u00A0' + z;
-        }
         return row.en;
     }
 
@@ -48,11 +39,6 @@
         if (!row) return '';
         const mode = getMode();
         if (mode === 'zh') return (row.zh || row.en).replace(/\n/g, '<br>');
-        if (mode === 'both') {
-            const z = row.zh || '';
-            if (!z || z === row.en) return row.en.replace(/\n/g, '<br>');
-            return (row.en + ' \u00A0' + z).replace(/\n/g, '<br>');
-        }
         return row.en.replace(/\n/g, '<br>');
     }
 
@@ -134,7 +120,7 @@
             zh: '清除以下时间及之后固定的房间',
         },
         'dayLayout.unlockWaveHint': {
-            en: 'Choose a later time (for example 9:40 AM) to drop only the newest wave of pins; an earlier wave (such as 9:20 AM) stays pinned. Times are from when each lock was applied.',
+            en: 'Choose a later time (for example 9:40AM) to drop only the newest wave of pins; an earlier wave (such as 9:20AM) stays pinned. Times are from when each lock was applied.',
             zh: '选较晚的时间（例如 9:40）只会撤销那一次及之后的固定；较早一次（如 9:20）固定的房间会保留。时间为每次点击「锁定当日」时的时间。',
         },
         'dayLayout.unlockEmptyWaves': {
@@ -213,7 +199,6 @@
         'view.toggleTitle': { en: 'Toggle calendar view', zh: '切换日历视图' },
         'btn.checkinCheckout': { en: 'Check-In<br>Check-Out', zh: '到店<br>离店' },
         'btn.checkinCheckoutShort': { en: 'CI / CO', zh: '到/离' },
-        'btn.checkinCheckoutTitle': { en: 'Show or hide check-in and checkout panels', zh: '显示或隐藏到店与离店面板' },
         'scratchPad.btn': { en: 'Pad', zh: '便笺' },
         'scratchPad.btnTitle': { en: 'Show or hide a movable scratch pad for temporary notes', zh: '显示或隐藏可拖动便笺，写临时备注' },
         'scratchPad.title': { en: 'Scratch pad', zh: '便笺' },
@@ -339,8 +324,8 @@
         'link.masseuseReport': { en: 'Masseuse report', zh: '按摩师报表' },
         'link.customersHoursReport': { en: 'Customers & hours', zh: '客户数与时长' },
         'link.serviceSummary': { en: 'Service summary', zh: '服务汇总' },
-        'link.dailyGrid': { en: 'Pay sheet', zh: '工资表' },
-        'link.dailyGridTitle': { en: 'Editable pay sheet by masseuse, separate from the calendar', zh: '可编辑的按摩师工资表，与日历分开保存' },
+        'link.dailyGrid': { en: 'Tracking Sheet', zh: '跟踪表' },
+        'link.dailyGridTitle': { en: 'Open the Tracking Sheet for the selected date', zh: '打开所选日期的跟踪表' },
         'link.servicesPay': { en: 'Services & Pay', zh: '服务与工资' },
         'link.checkinKiosk': { en: 'Check-in', zh: '客户登记' },
         'link.checkinKioskTitle': { en: 'Customer check-in kiosk', zh: '客户自助登记' },
@@ -408,6 +393,16 @@
         'noRooms.headerTitle': { en: 'Click to expand or collapse', zh: '点击展开或收起' },
         'loading': { en: 'Loading...', zh: '加载中…' },
         'unassigned.title': { en: '⚠️ Unassigned Bookings', zh: '⚠️ 未分配房间的预约' },
+        'calendar.roomOverlap': { en: 'Room overlap', zh: '房间冲突' },
+        'room.quickChange': { en: 'Change room', zh: '换房' },
+        'room.lockOne': { en: 'Lock this appointment’s room', zh: '锁定这笔预约的房间' },
+        'room.lockModeStart': { en: 'Lock Room', zh: '锁房' },
+        'room.lockModeDone': { en: 'Done', zh: '完成' },
+        'room.lockModeStatus': { en: 'Checked = locked · {n} changes · Done to save', zh: '勾选 = 锁房 · {n} 笔改动 · 点完成保存' },
+        'room.lockModeSaving': { en: 'Saving room locks…', zh: '正在保存房间锁定…' },
+        'room.unlockOne': { en: 'Unlock this appointment’s room', zh: '解锁这笔预约的房间' },
+        'dayLayout.unlockLegacy': { en: 'Review existing day locks', zh: '查看旧的整天锁定' },
+        'dayLayout.unlockLegacyShort': { en: 'Unlock Day', zh: '解除当日锁定' },
         'unassigned.suggestionsTitle': {
             en: 'Suggested fixes (least disruptive first)',
             zh: '建议处理顺序（优先少打扰客人）',
@@ -470,8 +465,8 @@
             en: 'Download a UTF-8 CSV file that opens in Excel',
             zh: '下载 UTF-8 CSV，可用 Excel 打开',
         },
-        'time.prevTitle': { en: 'Previous (30 min)', zh: '上一段（30 分钟）' },
-        'time.nextTitle': { en: 'Next (30 min)', zh: '下一段（30 分钟）' },
+        'time.prevTitle': { en: 'Previous (30min)', zh: '上一段（30 分钟）' },
+        'time.nextTitle': { en: 'Next (30min)', zh: '下一段（30 分钟）' },
         'time.nowBtn': { en: 'Now', zh: '现在' },
         'time.nowTitle': { en: 'Jump to current time (30-minute slot)', zh: '跳到当前时间（30 分钟时段）' },
         'time.syncCheckout': { en: 'Sync with checkout', zh: '与离店同步' },
@@ -563,21 +558,9 @@
             zh: '确定要从服务器删除这张截图吗？',
         },
         'lang.btnTitle': { en: 'Language: English — click for 中文', zh: '语言：英文 — 点击切换为中文' },
-        'lang.btnTitleZh': { en: 'Language: 中文 — click for English + 中文 (bilingual)', zh: '语言：中文 — 点击切换为中英对照' },
-        'lang.btnTitleBoth': { en: 'Language: English + 中文 — click to return to English', zh: '语言：中英对照 — 点击切换回英文' },
+        'lang.btnTitleZh': { en: 'Language: 中文 — click for English', zh: '语言：中文 — 点击切换为英文' },
         'lang.btnLabelEn': { en: 'EN', zh: 'EN' },
         'lang.btnLabelZh': { en: '中文', zh: '中文' },
-        'lang.btnLabelBoth': { en: 'EN·中文', zh: 'EN·中文' },
-        'zhBox.btn': { en: '译', zh: '译' },
-        'zhBox.btnTitle': { en: 'Type English or Chinese and translate it', zh: '输入中文或英文并翻译' },
-        'zhBox.title': { en: 'EN ⇄ 中文', zh: '中文 ⇄ EN' },
-        'zhBox.placeholder': { en: 'Type here', zh: '在此输入' },
-        'zhBox.copy': { en: 'Copy', zh: '复制' },
-        'zhBox.copied': { en: 'Copied', zh: '已复制' },
-        'zhBox.playTitle': { en: 'Play the translation', zh: '播放译文' },
-        'zhBox.stopTitle': { en: 'Stop', zh: '停止' },
-        'zhBox.working': { en: 'Translating…', zh: '翻译中…' },
-        'zhBox.fail': { en: 'Could not translate', zh: '无法翻译' },
         'header.toolbarLinksHideTitle': { en: 'Close reports & tools menu', zh: '关闭报表与工具菜单' },
         'header.toolbarLinksShowTitle': { en: 'Open reports & tools menu (vertical list)', zh: '打开报表与工具菜单（竖向列表）' },
         'lanShare.menuBtn': { en: 'Phone / tablet link', zh: '手机/平板链接' },
@@ -681,7 +664,7 @@
         'calendar.apptCapAriaZeroSingle': { en: 'No new single slots', zh: '无新的单人可约时段' },
         'calendar.apptCapAriaZeroCouple': { en: 'No new couple slots', zh: '无新的双人可约时段' },
         'calendar.apptCapRowTitle': {
-            en: 'Next {min} min: up to {s} new single(s), {c} couple(s) (rooms + massage staff); {f} facial slot(s) free (0 if no massage staff free; else min of FS pool vs overlaps and free single rooms in that window).',
+            en: 'Next {min}min: up to {s} new single(s), {c} couple(s) (rooms + massage staff); {f} facial slot(s) free (0 if no massage staff free; else min of FS pool vs overlaps and free single rooms in that window).',
             zh: '未来 {min} 分：最多新接单人 {s}、双人 {c}（房间+按摩人力）；面护可接 {f}（无按摩人力时为 0；否则取面护师余量、同时进行面护数与时段内空闲单人房数的较小值）。',
         },
         'calendar.apptsAvailHint': {
@@ -722,27 +705,51 @@
         'calendar.expandRoomsSidebar': { en: 'Show Rooms available column', zh: '展开可用房间列' },
         'calendar.collapseCapacitySidebar': { en: 'Hide Appointments Available column', zh: '收起可预约列' },
         'calendar.expandCapacitySidebar': { en: 'Show Appointments Available column', zh: '展开可预约列' },
-        'calendar.slotStepQuartersOn': { en: '15 min rows', zh: '15 分钟行' },
+        'calendar.slotStepQuartersOn': { en: '15min rows', zh: '15 分钟行' },
         'calendar.slotStepQuartersOff': { en: '½ hr rows', zh: '半小时行' },
         'calendar.slotStepToggleTitle': { en: 'Calendar grid: show every 15 minutes, or only each half hour (less busy).', zh: '日历网格：每 15 分钟一行，或仅半小时一行（更简洁）。' },
         'calendar.roomLockedTitle': { en: 'Room locked (click to unlock)', zh: '房间已锁定（点击解锁）' },
         'calendar.roomUnlockedTitle': { en: 'Room unlocked', zh: '房间未锁定' },
         'next.couple': { en: 'Next couple room:', zh: '下一间双人房：' },
         'next.single': { en: 'Next Single Room:', zh: '下一间单人房：' },
-        'next.coupleLine': { en: 'Next couple room: {time} (Rm {room})', zh: '下一间双人房：{time}（房间 {room}）' },
-        'next.singleLine': { en: 'Next Single Room: {time} (Rm {room})', zh: '下一间单人房：{time}（房间 {room}）' },
+        'next.roomsTitle': { en: 'Next available:', zh: '下一可用时段：' },
+        'next.coupleShort': { en: 'Couple', zh: '双人' },
+        'next.singleShort': { en: 'Single', zh: '单人' },
+        'next.roomShort': { en: 'Rm {room}', zh: '{room} 号房' },
         'facial.oneAt': { en: '1 facial at', zh: '1 次面部护理在' },
-        'facial.oneLine': { en: '1 facial', zh: '1 次面部护理' },
-        'facial.today': { en: 'Facials today:', zh: '今日面部护理：' },
+        'facial.today': { en: 'Facials', zh: '面部护理' },
+        'packageLayout.title': { en: 'Facial / Massage', zh: '面护 / 按摩' },
+        'packageLayout.open': { en: 'Edit facial and massage', zh: '调整面护和按摩' },
+        'packageLayout.facial': { en: 'Facial', zh: '面护' },
+        'packageLayout.massage': { en: 'Massage', zh: '按摩' },
+        'packageLayout.facialShort': { en: 'F', zh: '护' },
+        'packageLayout.massageShort': { en: 'M', zh: '按' },
+        'packageLayout.order': { en: 'Service order', zh: '服务顺序' },
+        'packageLayout.massageFirst': { en: 'Massage first', zh: '先按摩' },
+        'packageLayout.facialFirst': { en: 'Facial first', zh: '先面护' },
+        'packageLayout.massageRoom': { en: 'Massage room', zh: '按摩房间' },
+        'packageLayout.facialRoom': { en: 'Facial room', zh: '面护房间' },
+        'packageLayout.auto': { en: 'Auto', zh: '自动排房' },
+        'packageLayout.sameRoom': { en: 'Same room', zh: '同一房间' },
+        'packageLayout.specialist': { en: 'Facial specialist', zh: '面护师' },
+        'packageLayout.samePerson': { en: 'Same person', zh: '同一人' },
+        'packageLayout.saving': { en: 'Saving…', zh: '正在保存…' },
+        'packageLayout.saved': { en: 'Saved', zh: '已保存' },
+        'packageLayout.notSaved': { en: 'Change not saved.', zh: '未保存此次更改。' },
+        'packageLayout.failed': { en: 'Could not save the change.', zh: '无法保存更改。' },
+        'facial.shortBasic': { en: 'basic', zh: '基础' },
+        'facial.shortCustom': { en: 'custom', zh: '定制' },
+        'facial.withMassage': { en: 'w/ massage', zh: '配按摩' },
         'facial.finishedTitle': { en: 'Finished — facial time ended', zh: '已结束 — 面部时段已过' },
         'facialSpecialist.shortLabel': { en: 'FS', zh: '面护' },
         'facialSpecialist.calendarTitle': { en: 'Facial Specialist for the facial portion — leave blank if the masseuse did both', zh: '面部护理师（只做面部部分）— 若按摩师全程服务可留空' },
         'summaries.phoneFoldSr': {
-            en: 'Expand to show requested therapist list and facial schedule',
-            zh: '展开查看客户指定按摩师与面部护理安排',
+            en: 'Expand to show therapist order',
+            zh: '展开查看按摩师顺序',
         },
-        'summaries.phoneFoldLabel': { en: 'Req · Face', zh: '指定·面护' },
+        'summaries.phoneFoldLabel': { en: 'Therapist order', zh: '按摩师顺序' },
         'customerRequests.label': { en: 'Requested therapist (by customer):', zh: '客户指定按摩师：' },
+        'customerRequests.couple': { en: 'couple', zh: '双人' },
         'customerRequests.inCustNotes': { en: '(in cust notes)', zh: '（客户备注）' },
         'customerRequests.inSellerNotes': { en: '(staff notes)', zh: '（员工备注）' },
         'customerRequests.byUs': { en: '📞', zh: '📞' },
@@ -824,6 +831,7 @@
         'checkout.tipPlaceholder': { en: 'Tip', zh: '小费' },
         'checkout.cash': { en: 'cash', zh: '现金' },
         'checkout.servicesPaidLabel': { en: 'Services paid', zh: '服务费已收' },
+        'calendar.paidBadge': { en: 'Paid', zh: '已付款' },
         'checkout.servicesPaidTitle': {
             en: 'Service charges already settled (card/cash/Square). Online bookings are checked automatically. Phone bookings stay unchecked. Uncheck if you still need to collect service payment; leave checked to focus on tip only.',
             zh: '服务费用已结清（刷卡/现金/Square）。网上预约会自动勾选，电话预约默认不勾。若仍需收服务费请取消勾选；勾选后前台可主要确认小费。',
@@ -883,7 +891,6 @@
         'calendar.prepaymentWord': { en: 'prepayment', zh: '预付' },
         'calendar.badgeFirstVisitTitle': { en: 'First visit (1 visit in profile)', zh: '首次到店（档案 1 次）' },
         'calendar.badgeLoyaltyTitle': { en: 'Loyalty customer — {n} visits in profile', zh: '常客 — 档案 {n} 次到店' },
-        'calendar.badgeNewTitle': { en: 'Booked in the last hour', zh: '近一小时内新预订' },
         'calendar.badge3sTitle': { en: '3 Senses', zh: '三感' },
         'calendar.badgeLuxuryTitle': { en: 'Luxury package', zh: '豪华套餐' },
         'calendar.badgeExclusiveTitle': { en: 'Exclusive', zh: '尊享' },
@@ -1174,10 +1181,10 @@
         if (!Number.isFinite(m) || m < 0) return '';
         const mode = getMode();
         function enFmt() {
-            if (m < 60) return m + ' min';
+            if (m < 60) return m + 'min';
             const h = Math.floor(m / 60);
             const mm = m % 60;
-            return mm ? h + 'h ' + mm + 'm' : h + 'h';
+            return mm ? h + 'h' + mm + 'm' : h + 'h';
         }
         function zhFmt() {
             if (m < 60) return m + '分钟';
@@ -1303,17 +1310,14 @@
 
     function updateLangButtonFace(btn) {
         const mode = getMode();
-        btn.classList.remove('lang-mode-en', 'lang-mode-zh', 'lang-mode-both');
-        btn.classList.add(mode === 'en' ? 'lang-mode-en' : mode === 'zh' ? 'lang-mode-zh' : 'lang-mode-both');
+        btn.classList.remove('lang-mode-en', 'lang-mode-zh');
+        btn.classList.add(mode === 'en' ? 'lang-mode-en' : 'lang-mode-zh');
         if (mode === 'en') {
             btn.textContent = STRINGS['lang.btnLabelEn'].en;
             btn.title = format(STRINGS['lang.btnTitle']);
-        } else if (mode === 'zh') {
+        } else {
             btn.textContent = STRINGS['lang.btnLabelZh'].zh;
             btn.title = format(STRINGS['lang.btnTitleZh']);
-        } else {
-            btn.textContent = format({ en: 'EN·中文', zh: 'EN·中文' });
-            btn.title = format(STRINGS['lang.btnTitleBoth']);
         }
         btn.setAttribute('aria-label', btn.title);
     }

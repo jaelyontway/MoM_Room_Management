@@ -444,15 +444,15 @@ class RoomAssigner:
             ).all()
         }
         # Preserve DB room past/started only (not early check-in) so future appointments can still be re-optimized
-        if freeze_room_booking_ids:
-            for bid in freeze_room_booking_ids:
+        if freeze_room_booking_ids or protected_booking_ids:
+            for bid in freeze_room_booking_ids | protected_booking_ids:
                 if bid in existing_assignments:
                     continue
                 row = self.db.query(RoomAssignment).filter(
                     RoomAssignment.date == date,
                     RoomAssignment.booking_id == bid,
                 ).first()
-                if row and row.room and row.room != 'UNASSIGNED':
+                if row and row.room and row.room != 'UNASSIGNED' and (bid in freeze_room_booking_ids or row.auto_facial_room):
                     existing_assignments[bid] = row
 
         # Manager + frozen rooms: never move these in the rebalance pass below.
@@ -558,6 +558,8 @@ class RoomAssigner:
                 existing = existing_assignments[booking_id]
                 booking['room'] = existing.room
                 booking['reason'] = existing.reason
+                if existing.auto_facial_room:
+                    booking["auto_facial_room"] = existing.auto_facial_room
                 # Mark room as busy BEFORE auto-assigning others (skip UNASSIGNED)
                 if existing.room != 'UNASSIGNED':
                     self._mark_room_busy(
@@ -824,8 +826,200 @@ class RoomAssigner:
             date,
             couple_time_bounds,
         )
+        self._optimize_room_gaps(
+            sorted_bookings,
+            room_locked_booking_ids | protected_booking_ids | freeze_room_booking_ids | pair_auto_assigned,
+            ov_map,
+            date,
+        )
 
         return sorted_bookings
+
+    @staticmethod
+    def _free_room_windows(intervals, window):
+        start, end = window
+        for busy_start, busy_end in sorted(intervals):
+            if busy_end <= start:
+                continue
+            if busy_start >= end:
+                break
+            if busy_start > start:
+                yield start, busy_start
+            start = max(start, busy_end)
+        if start < end:
+            yield start, end
+
+    def _room_gap_score(self, occupancy, window):
+        slots = mixed_minutes = long_slots = short_gaps = longest_gap = 0
+        long_starts = []
+        for intervals in occupancy.values():
+            for start, end in self._free_room_windows(intervals, window):
+                minutes = int((end - start) / 60)
+                count = minutes // 60
+                slots += count
+                # A 30-minute remainder can upgrade one of the 60-minute slots to 90.
+                mixed_minutes += 60 * count + (30 if count and minutes % 60 >= 30 else 0)
+                long_count = minutes // 90
+                long_slots += long_count
+                long_starts.extend(start + index * 5400 for index in range(long_count))
+                short_gaps += 0 < minutes < 60
+                longest_gap = max(longest_gap, minutes)
+        return slots, mixed_minutes, long_slots, tuple(-t for t in sorted(long_starts)), -short_gaps, longest_gap
+
+    def _keeps_couple_capacity(self, baseline, candidate, window):
+        def double_windows(occupancy):
+            for intervals in (occupancy["5"], occupancy["6"], occupancy["0"] + occupancy["2"]):
+                yield from self._free_room_windows(intervals, window)
+
+        old_windows = list(double_windows(baseline))
+        new_windows = list(double_windows(candidate))
+        # Compare simultaneous double-room capacity at every possible service start.
+        for duration in (3600, 5400):
+            changes = defaultdict(int)
+            for windows, sign in ((old_windows, -1), (new_windows, 1)):
+                for start, end in windows:
+                    last_start = end - duration
+                    if last_start >= start:
+                        changes[(start, False)] += sign
+                        changes[(last_start, True)] -= sign
+            capacity_change = 0
+            for boundary in sorted(changes):
+                capacity_change += changes[boundary]
+                if capacity_change < 0:
+                    return False
+        return True
+
+    def _gap_move_candidates(self, bookings, locked_ids, overrides, now, close):
+        by_room = defaultdict(list)
+        for booking in bookings:
+            bid = booking["booking_id"]
+            source = booking.get("room")
+            if not self._movable_for_rebalance(booking, locked_ids, set(), overrides):
+                continue
+            ov = overrides.get(bid)
+            if any(getattr(ov, field, False) for field in (
+                "appointment_locked", "square_stack_mode", "room_split_last_minutes",
+                "couple_02d_single_facial_only", "facial_portion_room",
+            )):
+                continue
+            if booking.get("type") == "couple":
+                rooms = self.DOUBLE_ROOMS
+            else:
+                allowed = self.SINGLE_ROOMS if booking_requires_back_walking_bar_room(booking) else self.SINGLE_PRIORITY
+                rooms = _single_room_order_deprioritize_room3_for_facial(booking, allowed)
+            if source not in rooms:
+                continue
+            segments = physical_busy_segments_ts(booking, ov)
+            if len(segments) != 1 or segments[0][0] != source:
+                continue
+            _, start, end = segments[0]
+            if now <= start < close and end > start:
+                by_room[source].append((booking, (start, end), rooms))
+        for candidates in by_room.values():
+            candidates.sort(key=lambda item: item[1])
+            for index, item in enumerate(candidates):
+                groups = [(item,)]
+                if index + 1 < len(candidates):
+                    following = candidates[index + 1]
+                    if abs(item[1][1] - following[1][0]) <= _OCCUPANCY_MIN_OVERLAP_SEC:
+                        groups.append((item, following))
+                yield groups
+
+    def _optimize_room_gaps(self, bookings, locked_ids, overrides, date):
+        """Improve room capacity with single moves and back-to-back pairs."""
+        day = datetime.fromisoformat(date)
+        now = datetime.now()
+        start = max(day.replace(hour=10), now)
+        close = day.replace(hour=21)
+        if start >= close:
+            return
+        window = start.timestamp(), close.timestamp()
+        occupancy = self._build_occupancy_intervals_excluding_set(bookings, set(), overrides)
+        score = self._room_gap_score(occupancy, window)
+        changes = {}
+        for _ in range(2):
+            improved = False
+            for groups in self._gap_move_candidates(bookings, locked_ids, overrides, now.timestamp(), window[1]):
+                best_move = None
+                best_score = score
+                best_occupancy = occupancy
+                for group in groups:
+                    first, _, rooms = group[0]
+                    source = first["room"]
+                    if any(booking["room"] != source for booking, _, _ in group):
+                        continue
+                    intervals = [bounds for _, bounds, _ in group]
+                    for room in rooms:
+                        if room == source or any(
+                            room not in allowed or not self._room_free_for_interval(occupancy, room, *bounds)
+                            for _, bounds, allowed in group
+                        ):
+                            continue
+                        remaining = list(occupancy[source])
+                        for interval in intervals:
+                            remaining.remove(interval)
+                        trial = {**occupancy, source: remaining, room: occupancy[room] + intervals}
+                        trial_score = self._room_gap_score(trial, window)
+                        if trial_score > best_score and self._keeps_couple_capacity(occupancy, trial, window):
+                            best_move = group, room
+                            best_score, best_occupancy = trial_score, trial
+                if best_move:
+                    group, room = best_move
+                    for booking, _, _ in group:
+                        booking["room"] = room
+                        booking["reason"] = None
+                        changes[booking["booking_id"]] = room
+                    occupancy, score = best_occupancy, best_score
+                    improved = True
+            if not improved:
+                break
+        for bid, room in changes.items():
+            self._persist_auto_assignment(bid, room, None, date)
+        if changes:
+            self.db.commit()
+
+        self._optimize_facial_rooms(bookings, locked_ids, overrides, now.timestamp(), window, occupancy, score)
+
+    def _optimize_facial_rooms(self, bookings, locked_ids, overrides, now, window, occupancy, score):
+        """Try a separate facial room while keeping the massage room and service order."""
+        changed = False
+        for groups in self._gap_move_candidates(bookings, locked_ids, overrides, now, window[1]):
+            booking, interval, _ = groups[0][0]
+            service = (booking.get("service") or "").lower()
+            if booking.get("type") != "single" or "facial" not in service or "massage" not in service:
+                continue
+            if not 70 <= self._booking_duration_minutes(booking) <= 240:
+                continue
+            bid = booking["booking_id"]
+            source = booking["room"]
+            ov = overrides.get(bid)
+            best_room = None
+            best_occupancy = occupancy
+            for room in _single_room_order_deprioritize_room3_for_facial(booking, self.SINGLE_PRIORITY):
+                if room == source:
+                    continue
+                segments = physical_busy_segments_ts({**booking, "auto_facial_room": room}, ov)
+                if len(segments) != 2:
+                    continue
+                destination = next(((start, end) for rid, start, end in segments if rid == room), None)
+                if destination is None or not self._room_free_for_interval(occupancy, room, *destination):
+                    continue
+                remaining = list(occupancy[source])
+                remaining.remove(interval)
+                remaining.extend((start, end) for rid, start, end in segments if rid == source)
+                trial = {**occupancy, source: remaining, room: occupancy[room] + [destination]}
+                trial_score = self._room_gap_score(trial, window)
+                if trial_score > score and self._keeps_couple_capacity(occupancy, trial, window):
+                    best_room, best_occupancy, score = room, trial, trial_score
+            if best_room:
+                booking["auto_facial_room"] = best_room
+                occupancy = best_occupancy
+            saved = self._room_assignment_row_for_booking(bid)
+            if saved and saved.assigned_by == "auto" and saved.auto_facial_room != best_room:
+                saved.auto_facial_room = best_room
+                changed = True
+        if changed:
+            self.db.commit()
 
     def _repair_unassigned_bookings_after_conflicts(
         self,
@@ -1151,12 +1345,12 @@ class RoomAssigner:
                         if not self._room_free_for_interval(ri_be, double_room, c0, c1):
                             continue
                         e0, e1 = self._booking_time_bounds(e)
-                        e_singles = (
-                            ["1", "3", "4"]
-                            if booking_requires_back_walking_bar_room(e)
-                            else list(_BASE_SINGLE_PHYSICAL_ORDER)
-                        )
-                        r2_order = ["5", "6"] + _single_room_order_deprioritize_room3_for_facial(e, e_singles)
+                        if booking_requires_back_walking_bar_room(e):
+                            r2_order = _single_room_order_deprioritize_room3_for_facial(e, self.SINGLE_ROOMS)
+                        else:
+                            r2_order = self.DOUBLE_ROOMS + _single_room_order_deprioritize_room3_for_facial(
+                                e, _BASE_SINGLE_PHYSICAL_ORDER
+                            )
                         for r2 in r2_order:
                             if r2 == r:
                                 continue

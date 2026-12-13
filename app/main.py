@@ -20,7 +20,7 @@ from dateutil import parser as dateutil_parser
 from app.database import init_db, get_db, SessionLocal
 from app.schemas import (
     DayResponse, Event, UpdateRoomRequest, DayLayoutFreezeRequest,
-    UnlockRoomRequest, UpdateTherapistRequest, UpdateTipRequest,
+    BatchRoomLockRequest, LockRoomRequest, UnlockRoomRequest, UpdateTherapistRequest, UpdateTipRequest,
     SetSplitTimeRequest, SetCancelledNoShowRequest, SetDurationAdjustRequest, SetLateRequest, SetEarlyRequest,
     UnlockAppointmentRequest, UpdatePrepaymentRequest, UpdateTherapistOrderRequest,
     CheckInRequest, CheckInAddonNoteRequest, UpdatePressureRequest, UpdateFocusAreaRequest,
@@ -51,7 +51,12 @@ from app.models import (
     PaySheetDay,
 )
 from app.room_assigner import RoomAssigner, booking_requires_back_walking_bar_room
-from app.room_occupancy import physical_busy_segments_ts, facial_segment_start_iso, is_couple_facial_with_massage
+from app.room_occupancy import (
+    facial_segment_start_iso,
+    is_couple_facial_with_massage,
+    physical_busy_segments_ts,
+    standard_facial_minutes,
+)
 from app.unassigned_suggestions import compute_unassigned_fix_suggestions
 from app import notifications as notifications_module
 from app.square_service import SquareBookingsUnavailable, SquareService
@@ -471,23 +476,13 @@ def _duration_minutes(start_at: str, end_at: str) -> int:
 
 
 def _facial_massage_minutes(service: Optional[str], duration_min: int, package_type: Optional[str] = None) -> tuple:
-    """Return (massage_min, facial_min) for tip split.
-
-    Facial time is rounded: basic facial to 60 minutes, custom facial to 90,
-    and a facial inside a luxury package to 30. Massage is the rest of the visit.
-    """
+    """Return the service minutes used to split a tip between providers."""
     lower = (service or "").lower()
     luxury = (package_type or "") == "luxury" or "luxury" in lower
-    if luxury:
-        facial = 30
-    elif "custom" in lower and "facial" in lower:
-        facial = 90
-    else:
-        facial = 60
+    facial = 30 if luxury else standard_facial_minutes(service) or 60
     dur = max(0, int(duration_min or 0))
-    if dur > 0:
-        facial = min(facial, dur)
-    return (max(0, dur - facial), facial)
+    facial = min(facial, dur)
+    return (dur - facial, facial)
 
 
 def _is_facial_with_massage(service: Optional[str], booking_type: str, start_at: str, end_at: str) -> bool:
@@ -1292,9 +1287,22 @@ def build_day_response_for_date(
         )
         fs_seg_at = facial_segment_start_iso(booking, ov) if icfm else None
         couple_sf = getattr(ov, "couple_02d_single_facial_only", None) if ov else None
-        facial_portion_room_val = None
-        if ov and getattr(ov, "facial_portion_room", None):
-            facial_portion_room_val = (ov.facial_portion_room or "").strip() or None
+        facial_override = (getattr(ov, "facial_portion_room", None) or "").strip()
+        facial_portion_room_val = facial_override or booking.get("auto_facial_room")
+        facial_same_room = bool(facial_override and facial_override in ("SAME", booking["room"]))
+        if facial_same_room:
+            facial_portion_room_val = None
+        facial_room_split_at = None
+        if is_facial_with_massage and facial_portion_room_val and facial_portion_room_val != booking["room"]:
+            facial_first = getattr(ov, "facial_at", None) == "start"
+            for physical_room, segment_start, segment_end in physical_busy_segments_ts(booking, ov):
+                if physical_room == facial_portion_room_val or (
+                    facial_portion_room_val == "02D" and physical_room in ("0", "2") and physical_room != booking["room"]
+                ):
+                    facial_room_split_at = datetime.fromtimestamp(
+                        segment_end if facial_first else segment_start, timezone.utc
+                    ).isoformat()
+                    break
         addon_note_val = getattr(ov, "addon_note", None) if ov else None
         note_blob = " ".join(
             str(x or "").strip()
@@ -1389,6 +1397,8 @@ def build_day_response_for_date(
             ),
             facial_segment_start_at=fs_seg_at,
             facial_portion_room=facial_portion_room_val,
+            facial_room_mode=("same" if facial_same_room else "manual" if facial_override else "auto"),
+            facial_room_split_at=facial_room_split_at,
             room_split_last_minutes=(
                 int(ov.room_split_last_minutes)
                 if (ov and getattr(ov, "room_split_last_minutes", None))
@@ -2174,32 +2184,7 @@ def _freeze_room_booking_ids_for_date(bookings: List[Dict], date: str) -> set:
     Used to preserve existing DB room during auto-assign and when promoting auto→manager on recalc.
     Early check-in alone does NOT freeze — future appointments can still be re-optimized until start time.
     """
-    # Allow last-minute fixes for just-started sessions: do NOT freeze rooms for sessions that started
-    # within the last 30 minutes (still protected from UNASSIGNED elsewhere).
-    past = _past_booking_ids_for_date(bookings, date)
-    started = _started_booking_ids_for_date(bookings, date)
-    if not started:
-        return past
-    now = datetime.now()
-    recent_started: set = set()
-    for b in bookings:
-        try:
-            bid = b.get("booking_id")
-            if not bid or bid not in started:
-                continue
-            start_str = (b.get("start_at") or "").strip()
-            if not start_str:
-                continue
-            start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-            if start_dt.tzinfo:
-                start_local = start_dt.astimezone().replace(tzinfo=None)
-            else:
-                start_local = start_dt
-            if start_local >= (now - timedelta(minutes=30)):
-                recent_started.add(bid)
-        except Exception:
-            continue
-    return past | (started - recent_started)
+    return _past_booking_ids_for_date(bookings, date) | _started_booking_ids_for_date(bookings, date)
 
 
 def _protected_booking_ids_for_date(db: Session, bookings_for_assignment: List[Dict], date: str) -> set:
@@ -2440,7 +2425,8 @@ def _save_room_undo_snapshot(db: Session, date: str) -> None:
     """
     rows = db.query(RoomAssignment).filter(RoomAssignment.date == date).all()
     snapshot = [
-        {"booking_id": r.booking_id, "room": r.room, "assigned_by": r.assigned_by, "reason": r.reason}
+        {"booking_id": r.booking_id, "room": r.room, "assigned_by": r.assigned_by, "reason": r.reason,
+         "auto_facial_room": r.auto_facial_room}
         for r in rows
     ]
     unassigned_count = sum(1 for r in rows if r.room == "UNASSIGNED")
@@ -2542,7 +2528,7 @@ async def update_room(
             ov_fb = ov_cur or BookingOverride(booking_id=request.booking_id, date=request.date)
             if not ov_cur:
                 db.add(ov_fb)
-            ov_fb.facial_portion_room = None if request.room == "UNASSIGNED" else request.room
+            ov_fb.facial_portion_room = ("SAME" if slice_kind == "pkg_facial" else None) if request.room == "UNASSIGNED" else request.room
             if request.placement_override is not None:
                 if request.placement_override is True:
                     ov_fb.room_placement_override = True
@@ -2643,7 +2629,8 @@ async def update_room(
         
         promoted = 0
         for auto_assignment in auto_assignments:
-            if auto_assignment.booking_id in freeze_room_booking_ids and auto_assignment.room and auto_assignment.room != 'UNASSIGNED':
+            keep_split = auto_assignment.auto_facial_room and auto_assignment.booking_id in protected_booking_ids
+            if (auto_assignment.booking_id in freeze_room_booking_ids or keep_split) and auto_assignment.room and auto_assignment.room != 'UNASSIGNED':
                 auto_assignment.assigned_by = 'manager'
                 auto_assignment.updated_at = datetime.now()
                 promoted += 1
@@ -2740,6 +2727,7 @@ async def room_undo(date: str = Query(..., description="YYYY-MM-DD"), db: Sessio
             assigned_by=item.get("assigned_by", "auto"),
             date=date,
             reason=item.get("reason"),
+            auto_facial_room=item.get("auto_facial_room"),
         ))
     # Remove the undo snapshot so we don't undo again by mistake (one-shot undo)
     db.delete(row)
@@ -2888,6 +2876,75 @@ async def apply_rooms_from_photo_preview(
     }
 
 
+@app.post("/api/room/locks")
+async def batch_room_locks(request: BatchRoomLockRequest, db: Session = Depends(get_db)):
+    """Save the selected lock states in one transaction without reassigning rooms."""
+    try:
+        day = date_type.fromisoformat(request.date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date.")
+    ids = {change.booking_id for change in request.changes}
+    if len(ids) != len(request.changes):
+        raise HTTPException(status_code=400, detail="An appointment was entered twice.")
+    rows = {
+        row.booking_id: row for row in db.query(RoomAssignment).filter(
+            RoomAssignment.date == request.date, RoomAssignment.booking_id.in_(ids)
+        )
+    }
+    past = ids if day < date_type.today() else set()
+    if day == date_type.today():
+        today_bookings = _square_bookings_raw_for_date(db, request.date)
+        past = _past_booking_ids_for_date(
+            [{**booking, "booking_id": booking["id"]} for booking in today_bookings if booking["id"] in ids],
+            request.date,
+        )
+    if past:
+        overrides = db.query(BookingOverride).filter(
+            BookingOverride.date == request.date, BookingOverride.booking_id.in_(past),
+            BookingOverride.appointment_locked.is_(True),
+        )
+        past = past - {row.booking_id for row in overrides}
+
+    saved, rejected = {}, {}
+    removed_legacy_pin = False
+    for change in request.changes:
+        row = rows.get(change.booking_id)
+        if change.booking_id in past:
+            rejected[change.booking_id] = "Past appointment is locked."
+        elif not row or row.room != change.room or row.room in ("UNASSIGNED", "ADDON"):
+            rejected[change.booking_id] = "The room changed. Refresh the calendar and try again."
+        else:
+            assigned_by = "manager" if change.locked else "auto"
+            if row.assigned_by != assigned_by:
+                removed_legacy_pin |= row.reason == DAY_LAYOUT_FREEZE_REASON
+                row.assigned_by = assigned_by
+                row.reason = None
+            saved[change.booking_id] = change.locked
+    if removed_legacy_pin:
+        db.flush()
+        _sync_freeze_meta_after_pin_change(db, request.date)
+    db.commit()
+    return {"saved": saved, "rejected": rejected, "day_layout_frozen": _room_day_layout_has_pins(db, request.date)}
+
+
+@app.post("/api/room/lock")
+async def lock_room(request: LockRoomRequest, db: Session = Depends(get_db)):
+    """Pin a single existing placement without recomputing the day's schedule."""
+    if _check_past_locked(db, request.booking_id, request.date):
+        raise HTTPException(status_code=403, detail="Past appointment is locked.")
+    assignment = db.query(RoomAssignment).filter(
+        RoomAssignment.booking_id == request.booking_id,
+        RoomAssignment.date == request.date,
+    ).first()
+    if not assignment or assignment.room != request.room or assignment.room in ("UNASSIGNED", "ADDON"):
+        raise HTTPException(status_code=409, detail="The room has changed. Refresh the calendar and try again.")
+    if assignment.assigned_by != "manager":
+        assignment.assigned_by = "manager"
+        assignment.reason = None
+        db.commit()
+    return {"success": True, "room": assignment.room, "room_locked": True}
+
+
 @app.post("/api/room/unlock")
 async def unlock_room(request: UnlockRoomRequest, db: Session = Depends(get_db)):
     """Remove manager room assignment so the room can be auto-assigned again."""
@@ -2898,7 +2955,8 @@ async def unlock_room(request: UnlockRoomRequest, db: Session = Depends(get_db))
         RoomAssignment.date == request.date,
     ).first()
     if ra:
-        db.delete(ra)
+        ra.assigned_by = "auto"
+        ra.reason = None
         db.commit()
     day = _run_full_room_reassign_for_date(db, request.date)
     return {
@@ -2927,116 +2985,32 @@ async def day_layout_freeze_context(
 
 @app.post("/api/room/day-layout-freeze")
 async def day_layout_freeze(request: DayLayoutFreezeRequest, db: Session = Depends(get_db)):
-    """
-    Pin every auto-assigned room for this date so new Square bookings do not reshuffle existing placements.
-    Manual manager locks (reason not set to layout sentinel) are unchanged. Turning freeze off removes only
-    layout pins and re-runs auto-assign (manual placements stay).
-    """
+    """Release legacy day-layout locks without affecting single-appointment locks."""
     date = (request.date or "").strip()
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
-    promoted = 0
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
     if request.freeze:
-        lock_from_raw = (request.lock_appointments_starting_at_or_after_iso or "").strip()
-        eligible_ids: Optional[Set[str]] = None
-        if lock_from_raw:
-            try:
-                lock_cutoff = dateutil_parser.isoparse(lock_from_raw)
-            except Exception:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid lock_appointments_starting_at_or_after_iso (use ISO-8601, e.g. 2026-05-09T14:40:00-05:00)",
-                )
-            eligible_ids = _booking_ids_starting_at_or_after(db, date, lock_cutoff)
-        rows = (
-            db.query(RoomAssignment)
-            .filter(
-                RoomAssignment.date == date,
-                RoomAssignment.assigned_by == "auto",
-                RoomAssignment.room.notin_(("UNASSIGNED", "ADDON")),
-            )
-            .all()
-        )
-        if eligible_ids is not None:
-            rows = [r for r in rows if r.booking_id in eligible_ids]
-        batch_ts = datetime.now(timezone.utc)
-        locked_at_iso = batch_ts.isoformat()
-        for r in rows:
-            r.assigned_by = "manager"
-            r.reason = DAY_LAYOUT_FREEZE_REASON
-            r.updated_at = batch_ts
-            promoted += 1
-        if promoted > 0 or not lock_from_raw:
-            _upsert_room_day_layout_freeze_meta(db, date, locked_at_iso)
-        if promoted > 0 or not lock_from_raw:
-            _append_freeze_event(db, date, "lock", locked_at_iso)
-        db.commit()
-        logger.info(
-            "Day layout freeze ON for %s: promoted %s auto rows (partial_by_start=%s)",
-            date,
-            promoted,
-            bool(lock_from_raw),
-        )
-    else:
-        partial_iso = (request.unlock_promoted_at_or_after_iso or "").strip()
-        n = 0
-        if partial_iso:
-            try:
-                cutoff = dateutil_parser.isoparse(partial_iso)
-            except Exception:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Invalid unlock_promoted_at_or_after_iso (use ISO-8601, e.g. 2026-05-09T14:40:00+00:00)",
-                )
-            n = (
-                db.query(RoomAssignment)
-                .filter(
-                    RoomAssignment.date == date,
-                    RoomAssignment.reason == DAY_LAYOUT_FREEZE_REASON,
-                    RoomAssignment.updated_at >= cutoff,
-                )
-                .delete(synchronize_session=False)
-            )
-        else:
-            n = (
-                db.query(RoomAssignment)
-                .filter(RoomAssignment.date == date, RoomAssignment.reason == DAY_LAYOUT_FREEZE_REASON)
-                .delete(synchronize_session=False)
-            )
-        _sync_freeze_meta_after_pin_change(db, date)
-        _append_freeze_event(db, date, "unlock")
-        db.commit()
-        logger.info(
-            "Day layout freeze OFF for %s: removed %s layout pin rows (partial=%s)",
-            date,
-            n,
-            bool(partial_iso),
-        )
+        raise HTTPException(status_code=400, detail="Lock rooms from individual appointment cards.")
+
+    pins = db.query(RoomAssignment).filter(
+        RoomAssignment.date == date,
+        RoomAssignment.reason == DAY_LAYOUT_FREEZE_REASON,
+    )
+    partial_iso = (request.unlock_promoted_at_or_after_iso or "").strip()
+    if partial_iso:
+        try:
+            cutoff = dateutil_parser.isoparse(partial_iso)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid unlock time.")
+        pins = pins.filter(RoomAssignment.updated_at >= cutoff)
+    count = pins.update({"assigned_by": "auto", "reason": None}, synchronize_session=False)
+    _sync_freeze_meta_after_pin_change(db, date)
+    _append_freeze_event(db, date, "unlock")
+    db.commit()
     day = _run_full_room_reassign_for_date(db, date)
-    if request.freeze:
-        lock_from_msg = (request.lock_appointments_starting_at_or_after_iso or "").strip()
-        if lock_from_msg and promoted == 0:
-            msg = (
-                "No auto-assigned appointments start at or after that time — nothing was pinned. "
-                "Earlier pins and other assignments are unchanged."
-            )
-        elif lock_from_msg:
-            msg = (
-                f"Pinned {promoted} auto-assigned room(s) for appointments starting at or after the chosen time. "
-                "Earlier auto assignments were left unchanged. New bookings still slot into free rooms."
-            )
-        else:
-            msg = "Day layout locked: auto-assigned rooms are pinned. New bookings still slot into free rooms."
-    elif (request.unlock_promoted_at_or_after_iso or "").strip():
-        msg = (
-            "Removed layout pins promoted at or after the selected time; older pins stay. "
-            "Auto-assign recalculated. Manual room locks were not removed."
-        )
-    else:
-        msg = "Day layout pins cleared: auto-assign recalculated. Manual room locks were not removed."
-    return {"success": True, "message": msg, "day": day.model_dump(mode="json")}
+    return {"success": True, "message": f"Released {count} day layout lock(s).", "day": day.model_dump(mode="json")}
 
 
 @app.put("/api/therapist")
@@ -3204,7 +3178,7 @@ async def update_tip(request: UpdateTipRequest, db: Session = Depends(get_db)):
                 db.commit()
                 return {"success": True, "tip_amount": float(ov.tip_amount), "tip_amount_2": float(ov.tip_amount_2), "allocated": True}
 
-    # One tip entered: split by rounded facial time only when checkout asks to apportion.
+    # One tip entered: split by service time only when checkout asks to apportion.
     if not is_couple and explicit_tip2 is None and getattr(request, "apportion", None) is True and booking:
         service = booking.get("service") or ""
         start_at = booking.get("start_at") or ""
@@ -3861,8 +3835,12 @@ async def set_facial_layout(request: UpdateFacialLayoutRequest, db: Session = De
     room = (request.room or "").strip()
     if room.upper() == "02C":
         room = "02D"
-    if room in ("", "SAME", "UNASSIGNED"):
+    if room == "AUTO":
         room = None
+    elif room in ("", "UNASSIGNED"):
+        room = "SAME"
+    elif room not in ("SAME", "0", "1", "2", "3", "4", "5", "6", "02D"):
+        raise HTTPException(status_code=400, detail="Invalid facial room.")
     ov = db.query(BookingOverride).filter(
         BookingOverride.booking_id == request.booking_id,
         BookingOverride.date == request.date,
@@ -3871,7 +3849,12 @@ async def set_facial_layout(request: UpdateFacialLayoutRequest, db: Session = De
         ov = BookingOverride(booking_id=request.booking_id, date=request.date)
         db.add(ov)
     ov.facial_at = at
-    ov.facial_portion_room = room
+    if "room" in request.model_fields_set:
+        ov.facial_portion_room = room
+        if room is not None:
+            assignment = db.get(RoomAssignment, request.booking_id)
+            if assignment and assignment.date == request.date:
+                assignment.auto_facial_room = None
     ov.updated_at = datetime.now()
     db.commit()
     return {"success": True, "at": ov.facial_at, "room": ov.facial_portion_room}
@@ -5626,5 +5609,6 @@ async def root():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
+    # dec_spa: 8002 so TEST desk on 8000 is undisturbed
+    uvicorn.run(app, host="0.0.0.0", port=8002, reload=True)
 

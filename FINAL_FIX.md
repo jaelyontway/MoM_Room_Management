@@ -1,5 +1,7 @@
 # 最终解决方案 - 服务器运行旧代码
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 问题确认
 服务器只注册了 `/` 和 `/api/day`，没有 `/api/status`，说明运行的是旧代码。
 
@@ -8,7 +10,7 @@
 ### 1. 完全停止服务器
 在运行服务器的终端窗口按 `Ctrl+C`，或者运行：
 ```powershell
-Get-Process python | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 ### 2. 删除所有缓存
@@ -20,13 +22,13 @@ Get-ChildItem -Path . -Recurse -Filter "*.pyc" | Remove-Item -Force
 
 或者运行：
 ```bash
-python clean_restart.py
+.\restart_server.ps1
 ```
 
 ### 3. 验证代码
 运行：
 ```bash
-python check_routes.py
+python -m tools.diagnostics.check_routes
 ```
 
 应该看到 `/api/status` 在路由列表中。

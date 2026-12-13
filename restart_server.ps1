@@ -1,87 +1,89 @@
-# PowerShell script to restart the Square Bookings Sync server
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "Restarting Square Bookings Sync Server" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
+# Restart a dec_spa Dashboard started through one of its Windows launchers.
+param([switch]$Lan)
 
-# Step 1: Find and stop processes using port 8000
-Write-Host "`n[1/4] Stopping processes on port 8000..." -ForegroundColor Yellow
-$processes = Get-NetTCPConnection -LocalPort 8000 -ErrorAction SilentlyContinue | 
-    Select-Object -ExpandProperty OwningProcess -Unique
+$ErrorActionPreference = 'Stop'
+$launcher = Join-Path $PSScriptRoot 'run.py'
+$python = (Get-Command python -CommandType Application).Source
+$port = & $python $launcher --print-port
+if ($LASTEXITCODE -ne 0 -or $port -notmatch '^\d+$') {
+    throw 'Could not read the dec_spa Dashboard port.'
+}
 
-if ($processes) {
-    foreach ($pid in $processes) {
-        try {
-            $proc = Get-Process -Id $pid -ErrorAction SilentlyContinue
-            if ($proc -and $proc.ProcessName -eq "python") {
-                Write-Host "  Stopping Python process (PID: $pid)..." -ForegroundColor Gray
-                Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue
-            }
-        } catch {
-            # Process might already be gone
+function Get-DashboardListener {
+    $connections = netstat -ano -p TCP
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not inspect TCP listeners.'
+    }
+    $connections | ForEach-Object {
+        if ($_ -match "^\s*TCP\s+\S+:${port}\s+\S+\s+LISTENING\s+(\d+)\s*$") {
+            [int]$Matches[1]
+        }
+    } | Select-Object -Unique
+}
+
+$owners = @(Get-DashboardListener)
+if ($owners.Count -gt 1) {
+    throw "Multiple processes listen on port $port. Stop your Dashboard with Ctrl+C and retry."
+}
+
+$launchArgs = @('"{0}"' -f $launcher)
+if ($owners.Count -eq 1) {
+    $ownerId = $owners[0]
+    $owner = Get-Process -Id $ownerId
+    try {
+        $details = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerId"
+    } catch {
+        throw "Could not verify the process on port $port. Stop your Dashboard with Ctrl+C and retry."
+    }
+    $escapedLauncher = [regex]::Escape($launcher)
+    $projectLauncher = '^(?:"[^"]+"|\S+)\s+(?:"' + $escapedLauncher + '"|' + $escapedLauncher + ')(?:\s+--lan)?\s*$'
+    if ($owner.ProcessName -notmatch '^python(?:[\d.]+)?$' -or $details.CommandLine -notmatch $projectLauncher) {
+        throw "Port $port is occupied by a process this script cannot verify. Stop your Dashboard with Ctrl+C and retry."
+    }
+
+    if ($details.CommandLine -match '\s--lan\s*$') {
+        $Lan = $true
+    }
+    $owner.Refresh()
+    if ($owner.HasExited -or $ownerId -notin @(Get-DashboardListener)) {
+        throw "The listener changed while checking port $port. Retry the restart."
+    }
+    Stop-Process -InputObject $owner
+    if (-not $owner.WaitForExit(5000)) {
+        throw "The Dashboard did not stop. Check process $ownerId."
+    }
+}
+
+if ($Lan) {
+    $launchArgs += '--lan'
+}
+$server = Start-Process -FilePath $python -ArgumentList $launchArgs -WorkingDirectory $PSScriptRoot `
+    -WindowStyle Hidden -RedirectStandardOutput (Join-Path $PSScriptRoot 'dashboard.stdout.log') `
+    -RedirectStandardError (Join-Path $PSScriptRoot 'dashboard.stderr.log') -PassThru
+
+$url = "http://127.0.0.1:$port"
+for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    if ($server.HasExited) {
+        break
+    }
+    $listeners = @(Get-DashboardListener)
+    if ($listeners.Count -eq 1 -and $listeners[0] -ne $server.Id) {
+        # A Windows virtualenv can run Python through a redirector.
+        $listener = Get-CimInstance Win32_Process -Filter "ProcessId = $($listeners[0])"
+        if ($listener.ParentProcessId -ne $server.Id) {
+            break
         }
     }
-    Write-Host "  [OK] Stopped processes" -ForegroundColor Green
-} else {
-    Write-Host "  [INFO] No processes found on port 8000" -ForegroundColor Gray
-}
-
-# Step 2: Wait for port to be released
-Write-Host "`n[2/4] Waiting for port to be released..." -ForegroundColor Yellow
-Start-Sleep -Seconds 2
-
-# Step 3: Clean Python cache (optional)
-Write-Host "`n[3/4] Cleaning Python cache..." -ForegroundColor Yellow
-if (Test-Path "app\__pycache__") {
-    Remove-Item -Path "app\__pycache__" -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "  [OK] Cleaned app cache" -ForegroundColor Green
-}
-if (Test-Path "__pycache__") {
-    Remove-Item -Path "__pycache__" -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "  [OK] Cleaned root cache" -ForegroundColor Green
-}
-
-# Step 4: Verify configuration
-Write-Host "`n[4/4] Verifying configuration..." -ForegroundColor Yellow
-python verify_server_config.py
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "`n[WARN] Configuration check had issues" -ForegroundColor Yellow
-    Write-Host "  But continuing anyway..." -ForegroundColor Gray
-}
-
-# Step 5: Start the server
-Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host "Starting server..." -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "`nServer will start in a new window." -ForegroundColor Yellow
-Write-Host "Press Ctrl+C in that window to stop the server.`n" -ForegroundColor Yellow
-
-# Start server in new window
-Start-Process python -ArgumentList "run.py" -WindowStyle Normal
-
-# Wait a bit for server to start
-Start-Sleep -Seconds 3
-
-# Test the server
-Write-Host "Testing server status..." -ForegroundColor Yellow
-try {
-    $response = Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/status" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
-    $data = $response.Content | ConvertFrom-Json
-    
-    Write-Host "`n========================================" -ForegroundColor Cyan
-    if ($data.using_real_api) {
-        Write-Host "[SUCCESS] Server is running with REAL Square API!" -ForegroundColor Green
-    } else {
-        Write-Host "[WARN] Server is running but using MOCK DATA" -ForegroundColor Yellow
-        Write-Host "  Check your .env file and server logs" -ForegroundColor Gray
+    if ($listeners.Count -eq 1) {
+        try {
+            $status = Invoke-RestMethod -Uri "$url/api/status" -TimeoutSec 2
+            Write-Host "Dashboard ready at $url (Square API enabled: $($status.using_real_api))."
+            exit 0
+        } catch {
+            # The listener may be up before the status endpoint is ready.
+        }
     }
-    Write-Host "========================================" -ForegroundColor Cyan
-    Write-Host "`nServer URL: http://127.0.0.1:8000" -ForegroundColor Cyan
-    Write-Host "Status API: http://127.0.0.1:8000/api/status" -ForegroundColor Cyan
-} catch {
-    Write-Host "`n[WARN] Server might still be starting..." -ForegroundColor Yellow
-    Write-Host "  Wait a few seconds and check: http://127.0.0.1:8000/api/status" -ForegroundColor Gray
-    Write-Host "  Error: $($_.Exception.Message)" -ForegroundColor Gray
+    Start-Sleep -Milliseconds 500
 }
 
-Write-Host "`nDone! Check the server window for logs." -ForegroundColor Green
-
+throw "Dashboard startup could not be verified at $url. See dashboard.stderr.log."

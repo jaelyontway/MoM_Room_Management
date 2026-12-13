@@ -1,5 +1,7 @@
 # 修复服务器问题
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## 问题
 - `/api/status` 返回 404
 - 显示使用 Mock Data
@@ -12,7 +14,7 @@
 ### 1. 完全停止所有服务器
 在 PowerShell 中运行：
 ```powershell
-Get-Process python | Where-Object {$_.Path -like "*python*"} | Stop-Process -Force
+# Press Ctrl+C in this Dashboard's server terminal.
 ```
 
 或者手动：
@@ -44,7 +46,7 @@ INFO:     Uvicorn running on http://127.0.0.1:8000
 ### 5. 测试
 在另一个终端运行：
 ```bash
-python test_server_status.py
+python -m tools.diagnostics.dashboard_status
 ```
 
 应该看到：
@@ -62,6 +64,6 @@ Response: {'using_real_api': True, ...}
 ## 如果还是不行
 
 1. 检查 `.env` 文件是否存在且正确
-2. 运行 `python verify_server_config.py` 确认配置
+2. 运行 `python -m tools.diagnostics.verify_server_config` 确认配置
 3. 查看服务器启动日志中的错误信息
 

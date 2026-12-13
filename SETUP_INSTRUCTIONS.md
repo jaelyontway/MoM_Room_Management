@@ -32,7 +32,7 @@ THERAPIST_TEAM_MEMBER_IDS=
 Run this command to test your Square API connection:
 
 ```bash
-python test_square_connection.py
+python -m tools.diagnostics.square.probe_square_connection
 ```
 
 You should see:
@@ -88,7 +88,7 @@ If you see "Using Mock Data":
 
 2. **Verify credentials** - Run:
    ```bash
-   python test_square_connection.py
+   python -m tools.diagnostics.square.probe_square_connection
    ```
 
 3. **Restart the server** - Stop it (Ctrl+C) and run `python run.py` again
@@ -99,12 +99,12 @@ If you see "Using Mock Data":
 
 ```bash
 # Test API connection
-python test_square_connection.py
+python -m tools.diagnostics.square.probe_square_connection
 
 # Start the server
 python run.py
 
 # Verify server config
-python verify_server_config.py
+python -m tools.diagnostics.verify_server_config
 ```
 

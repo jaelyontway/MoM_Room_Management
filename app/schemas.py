@@ -46,6 +46,8 @@ class Event(BaseModel):
     facial_segment_start_at: Optional[str] = None  # ISO when facial portion starts (split display / occupancy)
     # When couple split is on: room assigned to the facial-only block (main `room` is couples massage room)
     facial_portion_room: Optional[str] = None
+    facial_room_mode: Optional[str] = None
+    facial_room_split_at: Optional[str] = None
     # Last N minutes of this booking are in room_split_room; the main room is only the earlier part.
     room_split_last_minutes: Optional[int] = None
     room_split_room: Optional[str] = None
@@ -231,6 +233,21 @@ class UpdateRoomRequest(BaseModel):
 class UnlockRoomRequest(BaseModel):
     booking_id: str
     date: str
+
+
+class LockRoomRequest(UnlockRoomRequest):
+    room: str
+
+
+class RoomLockChange(BaseModel):
+    booking_id: str
+    room: str
+    locked: bool
+
+
+class BatchRoomLockRequest(BaseModel):
+    date: str
+    changes: list[RoomLockChange] = Field(min_length=1, max_length=200)
 
 
 class UpdateTherapistRequest(BaseModel):

@@ -55,7 +55,7 @@ python run_room_dashboard.py
 
 1. 检查 `.env` 文件中的 Square API 凭证
 2. 查看日志：`room_assignment.log`
-3. 运行测试：`python test_room_system.py`
+3. 运行测试：`python -m tools.diagnostics.probe_legacy_room_system`
 
 ## 📖 详细文档
 

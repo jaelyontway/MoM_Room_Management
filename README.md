@@ -10,13 +10,14 @@ Automatically block a second therapist when a couple's massage is booked in Squa
 - 手动调整房间分配
 - 冲突检测和提示
 
-**快速开始房间分配系统**：
-```bash
-python run_room_dashboard.py
-```
-然后打开浏览器访问 `http://localhost:5001`
+**Dashboard 快速开始**
 
-详细说明请查看 [ROOM_ASSIGNMENT_GUIDE.md](ROOM_ASSIGNMENT_GUIDE.md)
+```powershell
+python -m pip install -r requirements.txt
+.\start_server.ps1 -Local
+```
+
+打开 [Dashboard](http://127.0.0.1:8002/)。[Dashboard 指南](README_FASTAPI.md#quick-start)包含重启、Mock 演示和测试步骤。手动排查命令见 [Developer Tools](tools/README.md)。
 
 ---
 

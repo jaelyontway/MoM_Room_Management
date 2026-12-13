@@ -1,5 +1,7 @@
 # Quick Start Guide - Spa Room Management Dashboard
 
+> 历史记录。当前 Dashboard 启动、端口和重启命令见 [Dashboard Quick Start](README_FASTAPI.md#quick-start)。
+
 ## Installation
 
 1. Install dependencies:

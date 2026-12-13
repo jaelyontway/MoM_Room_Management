@@ -17,25 +17,35 @@ A manager-only dashboard for automatically assigning room numbers to Square appo
 
 ## Quick Start
 
-### 1. Install Dependencies
+From the repository root, install the dependencies and launch the Dashboard:
 
-```bash
-pip install -r requirements.txt
+```powershell
+python -m pip install -r requirements.txt
+.\start_server.ps1 -Local
 ```
 
-### 2. Run the Application
+Open [the Dashboard](http://127.0.0.1:8002/) or check [API status](http://127.0.0.1:8002/api/status). Keep the server terminal open. For LAN access, run `.\start_server.ps1` or double-click `start_server.bat`, then open `http://<PC-IPv4>:8002` on a device on the same Wi-Fi. The launcher uses the active `python`, including an activated virtual environment.
 
-```bash
-uvicorn app.main:app --reload
+To restart on Windows, run `.\restart_server.ps1` from another PowerShell window. It preserves LAN access when restarting a verified LAN launch. A fresh start uses localhost unless you pass `-Lan`. Check `dashboard.stderr.log` if it reports a startup error. To restart manually, press Ctrl+C in the server terminal and run the launch command again.
+
+### Demo with sample bookings
+
+Use a separate copy of this project with no real data. Before starting, leave `.env` absent, clear any Square credentials inherited by your shell, and leave `room_assignments.db` absent in that demo copy so the app creates a fresh SQLite database.
+
+1. Open the Dashboard, select **Today**, and click **Refresh**.
+2. Confirm the status says **Using Mock Data** and the calendar shows sample appointment cards.
+3. Check for room labels on assigned cards or entries under **Unassigned Bookings** for any sample appointment without a room. Room assignments are computed when the calendar loads.
+
+### Run automated tests
+
+```powershell
+python -m pip install pytest
+python -m pytest
 ```
 
-The dashboard will be available at: http://127.0.0.1:8000/
+### Run manual diagnostics
 
-### 3. Access the Dashboard
-
-Open your browser and navigate to:
-- Main dashboard: http://127.0.0.1:8000/
-- API endpoint: http://127.0.0.1:8000/api/day?date=2026-01-06
+From the repository root, run `python -m tools.diagnostics.dashboard_status` to check the running Dashboard. See the [developer tools guide](tools/README.md) for other diagnostics.
 
 ## Room Setup
 
@@ -128,6 +138,8 @@ The application currently uses mock Square data for development. To integrate wi
 │   ├── index.html           # Dashboard HTML
 │   ├── style.css            # Calendar styling
 │   └── app.js               # Frontend JavaScript
+├── tests/                   # Automated tests
+├── tools/diagnostics/       # Manual diagnostics
 ├── requirements.txt         # Python dependencies
 └── README_FASTAPI.md        # This file
 ```

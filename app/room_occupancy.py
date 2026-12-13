@@ -26,16 +26,29 @@ def duration_minutes(start_at: str, end_at: str) -> int:
         return 0
 
 
+def standard_facial_minutes(service: Optional[str]) -> Optional[int]:
+    lower = (service or "").lower()
+    if "custom facial" in lower or "facial custom" in lower or "定制面部护理" in lower:
+        return 85
+    if "basic facial" in lower or "facial basic" in lower or "基础面部护理" in lower:
+        return 55
+    return None
+
+
 def facial_massage_minutes(service: Optional[str], duration_min: int) -> Tuple[int, int]:
-    """Return (massage_min, facial_min) for tip/split logic; total ~= duration."""
+    """Return (massage_min, facial_min) for a combined service."""
     import re
     lower = (service or "").lower()
+    standard = standard_facial_minutes(service)
+    if standard is not None:
+        facial_min = min(max(0, duration_min), standard)
+        return (max(0, duration_min - facial_min), facial_min)
     named = re.search(r"\b(?:w|with)\s+(\d+)\s*min(?:ute)?s?\s+massage\b", lower)
     if named and ("relax" in lower or "package" in lower):
         massage_min = min(max(1, int(named.group(1))), max(0, duration_min))
         return (massage_min, max(0, duration_min - massage_min))
     if (
-        ("custom facial" in lower or "facial custom" in lower or "facial package" in lower)
+        "facial package" in lower
         and "massage" in lower
         and ("90 min" in lower or "90min" in lower or " 90 " in lower)
     ):
@@ -44,30 +57,6 @@ def facial_massage_minutes(service: Optional[str], duration_min: int) -> Tuple[i
         massage_min = 60
         facial_min = max(0, duration_min - massage_min)
         return (massage_min, facial_min)
-    if ("basic facial" in lower or "facial basic" in lower) and duration_min <= 65:
-        return (30, 25)
-    if ("custom facial" in lower or "facial custom" in lower) and 75 <= duration_min <= 105:
-        if duration_min >= 88:
-            return (60, 30)
-        return (60, 25)
-    # Long couples + custom facial + massage (e.g. 60 min couples massage + 90 min facial = 150)
-    if (
-        ("custom facial" in lower or "facial custom" in lower)
-        and "massage" in lower
-        and duration_min > 105
-        and ("couple" in lower or "couples" in lower)
-    ):
-        m = 60
-        return (m, max(0, duration_min - m))
-    # Couples + basic facial + massage beyond the short 65-min path
-    if (
-        ("basic facial" in lower or "facial basic" in lower)
-        and "massage" in lower
-        and duration_min > 65
-        and ("couple" in lower or "couples" in lower)
-    ):
-        m = 60
-        return (m, max(0, duration_min - m))
     half = duration_min // 2
     return (half, duration_min - half)
 
@@ -222,11 +211,21 @@ def _single_package_facial_segments(booking, ov, start_ts, end_ts, room):
         return None
     if room == "02D":
         return None
-    dest = ((getattr(ov, "facial_portion_room", None) or "") if ov else "").strip()
-    if not dest or dest in ("UNASSIGNED", "ADDON", room):
+    dest = (getattr(ov, "facial_portion_room", None) or booking.get("auto_facial_room") or "").strip()
+    if not dest or dest in ("SAME", "UNASSIGNED", "ADDON", room):
         return None
     dur = max(0, int(round((end_ts - start_ts) / 60.0)))
-    massage_min, facial_min = facial_massage_minutes(booking.get("service"), dur)
+    import re
+    named = re.search(r"\b(?:w|with)\s+\d+\s*min(?:ute)?s?\s+massage\b", service)
+    if standard_facial_minutes(service) is not None or (named and ("relax" in service or "package" in service)):
+        massage_min, facial_min = facial_massage_minutes(service, dur)
+    elif dur >= 120:
+        massage_min, facial_min = dur - 60, 60
+    elif dur > 65 and "facial package" in service:
+        massage_min = min(85, dur)
+        facial_min = dur - massage_min
+    else:
+        massage_min, facial_min = facial_massage_minutes(service, dur)
     if massage_min <= 0 or facial_min <= 0:
         return None
     frac = facial_min / float(massage_min + facial_min)

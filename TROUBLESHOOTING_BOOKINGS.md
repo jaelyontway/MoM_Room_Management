@@ -50,13 +50,13 @@ The location ID might not match where your appointments are stored.
 
 ```bash
 # Test API connection
-python test_square_connection.py
+python -m tools.diagnostics.square.probe_square_connection
 
 # Debug bookings
-python debug_bookings.py
+python -m tools.diagnostics.square.debug_bookings
 
 # Check all bookings
-python check_all_bookings.py
+python -m tools.diagnostics.square.check_all_bookings
 ```
 
 ## Next Steps
