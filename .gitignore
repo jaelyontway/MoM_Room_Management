@@ -74,7 +74,7 @@ data/google_reviews/
 /tools/diagnostics/*.py
 !/tools/diagnostics/__init__.py
 !/tools/diagnostics/dashboard_status.py
-!/tools/diagnostics/check_calendar_display.py
 /tools/diagnostics/square/*.py
-!/tools/diagnostics/square/__init__.py
-!/tools/diagnostics/square/probe_square_connection.py
+
+# Local voice booking test page
+/static/voice_test.html

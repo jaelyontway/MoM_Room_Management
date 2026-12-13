@@ -1,5 +1,19 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Keep detailed diagnostics local
+
+- **Before** — GitHub 的 `dec` 还包含独立语音测试页和两项详细诊断。
+- **What changed** — 停止跟踪语音测试页、日历和 Square 连接诊断及其包标记，公开指南改用保留下来的状态检查。
+- **Why it works** — Git 只排除本机辅助文件，Dashboard 可继续加载原有页面及 API，访客仍可确认运行与数据模式。
+- **Code references** — `tools/diagnostics/dashboard_status.py:6` 继续使用正式端口，`static/voice_book.html:121` 仍调用预约接口，`.gitignore` 末尾记录本机文件规则。
+
+  ```gitignore
+  !/tools/diagnostics/dashboard_status.py
+  /static/voice_test.html
+  ```
+
+- **References** — `tools/README.md:3` 和 `docs/square.md:5` 提供保留的状态与排查入口。
+
 ## 2026-12-12 — Publish the current 8002 Dashboard
 
 - **Before** — GitHub 的 `dec` 同时包含当前 Dashboard、独立的 Square 同步、个人工具和一份已跟踪的运行数据库。
