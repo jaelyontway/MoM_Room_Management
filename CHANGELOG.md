@@ -1,5 +1,19 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Keep standalone pages on the local machine
+
+- **Before** — `dec` 还跟踪单独的报表、服务设置、英中词汇表和旧签到页，这些页面没有被主 Dashboard 加载。
+- **What changed** — 停止跟踪这七个页面和资源，并在本机保留原文件。
+- **Why it works** — 主 Dashboard 的 Tracking Sheet、翻译和签到仍使用原来的链接、脚本和 API。
+- **Code references** — `.gitignore` 末尾的页面排除规则，`static/index.html:106` 的 Tracking Sheet 入口和 `static/index.html:665` 的翻译脚本。
+
+  ```gitignore
+  /static/checkin.html
+  /static/services.html
+  /static/glossary_en_zh.html
+  /static/glossary_ipa_words.json
+  ```
+
 ## 2026-12-12 — Keep detailed diagnostics local
 
 - **Before** — GitHub 的 `dec` 还包含独立语音测试页和两项详细诊断。

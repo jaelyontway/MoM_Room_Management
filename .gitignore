@@ -78,3 +78,12 @@ data/google_reviews/
 
 # Local voice booking test page
 /static/voice_test.html
+
+# Local standalone pages outside the main Dashboard
+/static/checkin.html
+/static/customers_hours_report.html
+/static/services.html
+/static/reports.html
+/static/services_report.html
+/static/glossary_en_zh.html
+/static/glossary_ipa_words.json
