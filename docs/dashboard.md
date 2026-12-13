@@ -24,9 +24,9 @@ python -m pip install -r requirements.txt
 .\quick_start.ps1
 ```
 
-Open [the Dashboard](http://127.0.0.1:8002/) or check [API status](http://127.0.0.1:8002/api/status). Keep the server terminal open. For LAN access, run `.\start_server.ps1` or double-click `start_server.bat`, then open `http://<PC-IPv4>:8002` on a device on the same Wi-Fi. The launcher uses the active `python`, including an activated virtual environment.
+Open [the Dashboard](http://127.0.0.1:8002/) or check [API status](http://127.0.0.1:8002/api/status). Keep the server terminal open. For phone access on the same Wi-Fi, run `.\quick_start.ps1 -Lan` and open `http://<PC-IPv4>:8002` on the phone. The launcher uses the active `python`, including an activated virtual environment.
 
-To restart on Windows, run `.\restart_server.ps1` from another PowerShell window. It preserves LAN access when restarting a verified LAN launch. A fresh start uses localhost unless you pass `-Lan`. Check `dashboard.stderr.log` if it reports a startup error. To restart manually, press Ctrl+C in the server terminal and run the launch command again.
+To restart, press Ctrl+C in the server terminal and run the same launch command again.
 
 ### Demo with sample bookings
 

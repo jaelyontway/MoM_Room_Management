@@ -1,5 +1,21 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Publish a single Windows launcher
+
+- **Before** — Quick Start 依赖另一个启动脚本，GitHub 上还有独立的批处理和重启入口。
+- **What changed** — `quick_start.ps1` 直接调用 `run.py`，通过 `-Lan` 支持局域网访问，其余 Windows 启动脚本保留在本机并停止跟踪。
+- **Why it works** — 同一入口使用当前 Python 和项目工作目录，通过正式 launcher 维持原本的 8002 端口。
+- **Code references** — `quick_start.ps1:2` 定义局域网参数，`quick_start.ps1:11` 调用 Python，`run.py:5` 定义 8002。
+
+  ```powershell
+  if ($Lan) {
+      $launchArgs += '--lan'
+  }
+  & python $launcher @launchArgs
+  ```
+
+- **References** — `docs/dashboard.md:19` 说明本机启动、手机访问和重启。
+
 ## 2026-12-12 — Keep standalone pages on the local machine
 
 - **Before** — `dec` 还跟踪单独的报表、服务设置、英中词汇表和旧签到页，这些页面没有被主 Dashboard 加载。

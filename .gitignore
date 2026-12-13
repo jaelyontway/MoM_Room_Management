@@ -87,3 +87,8 @@ data/google_reviews/
 /static/services_report.html
 /static/glossary_en_zh.html
 /static/glossary_ipa_words.json
+
+# Local copies of legacy Windows launchers
+/start_server.ps1
+/start_server.bat
+/restart_server.ps1
