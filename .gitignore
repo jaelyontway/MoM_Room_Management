@@ -55,3 +55,5 @@ roster_overrides.json
 # Google Takeout / Business Profile reviews (customer comments)
 data/google_reviews/
 
+# Local copies of historical Dashboard guides
+/docs/archive/

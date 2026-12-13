@@ -1,5 +1,12 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Keep historical guides local
+
+- **Before** — 历史指南随 `dec` 分支发布，部分公开文档链接到归档目录。
+- **What changed** — 将 `docs/archive/` 保留在本机并从 Git 跟踪中移除，公开文档改为指向当前指南。
+- **Why it works** — 精确的 ignore 规则保留本地归档，同时防止后续提交再次添加该目录。
+- **References** — `.gitignore` 末尾的本地归档规则，`README_FASTAPI.md:19` 当前快速开始，`PROJECT_SUMMARY.md:26` 和 `readme_jaelyn.md:163` 更新后的指南引用。
+
 ## 2026-12-12 — Archive superseded Dashboard guides
 
 - **Before** — 11 份旧指南与当前 Quick Start 同在根目录，仓库还保留了两个一次性脚本。

@@ -23,7 +23,7 @@ A complete FastAPI-based room management dashboard has been built from scratch.
 ├── requirements.txt          # FastAPI dependencies
 ├── run.py                    # Simple run script
 ├── README_FASTAPI.md          # Full documentation
-└── docs/archive/QUICK_START_FASTAPI.md     # Quick start guide
+└── README_FASTAPI.md         # Current quick start guide
 ```
 
 ## 🎯 Features Implemented

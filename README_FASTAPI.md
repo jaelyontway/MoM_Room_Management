@@ -144,10 +144,6 @@ The application currently uses mock Square data for development. To integrate wi
 └── README_FASTAPI.md        # This file
 ```
 
-## Archived guides
-
-[Earlier setup and troubleshooting notes](docs/archive/README.md) are available for reference.
-
 ## Notes
 
 - Square is READ-ONLY in this project

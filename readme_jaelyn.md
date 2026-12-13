@@ -160,7 +160,7 @@ Then restart with `start_server.bat`.
 1. Confirm `.env` exists in the project root (same folder as `start_server.bat`)
 2. Check token / location / environment values
 3. Restart the server after any `.env` edit
-4. See `docs/archive/SETUP_NEW_COMPUTER.md` and `FIX_SQUARE_API_CONNECTION.md` if present
+4. See `README_FASTAPI.md` and `FIX_SQUARE_API_CONNECTION.md` for setup and connection troubleshooting
 
 ### Database issues
 Delete the local DB and restart (it will be recreated):
@@ -176,7 +176,7 @@ Close the `start_server.bat` window, or press `Ctrl+C` in that window, then any 
 
 ## Related docs
 
-- `docs/archive/SETUP_NEW_COMPUTER.md` — older / alternate setup notes
+- `README_FASTAPI.md` — current Dashboard quick start for dec_spa
 - `VOICE_BOOKING.md` — voice booking page and API
 - `env.example` — list of supported environment variables
 
