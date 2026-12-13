@@ -1,5 +1,21 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Separate the current Dashboard from older tools
+
+- **Before** — 旧版 5001 的实现、重复指南和独立的 Square 预约同步脚本与 8002 的运行入口混在根目录。
+- **What changed** — 将 5001 实现和九份旧指南移到本机归档，Square 同步代码和指南集中到 `integrations/square_booking_sync/`。
+- **Why it works** — 8002 继续走原有 launcher，两个 Square 兼容入口转交给独立模块，归档由现有 ignore 规则保留在本机。
+- **Code references** — `run.py:5` 和 `quick_start.ps1:1` 是保留的 Dashboard 入口，`main.py:2`、`polling_mode.py:2` 转交 Square 命令，`integrations/square_booking_sync/webhook.py:5` 和 `integrations/square_booking_sync/polling.py:10` 使用包内导入。
+
+  ```python
+  from integrations.square_booking_sync.webhook import main
+
+  if __name__ == "__main__":
+      main()
+  ```
+
+- **References** — `integrations/square_booking_sync/README.md:1` 记录独立运行方法，`docs/archive/README.md` 是本机归档索引。
+
 ## 2026-12-12 — Keep historical guides local
 
 - **Before** — 历史指南随 `dec` 分支发布，部分公开文档链接到归档目录。

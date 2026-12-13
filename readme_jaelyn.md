@@ -160,7 +160,7 @@ Then restart with `start_server.bat`.
 1. Confirm `.env` exists in the project root (same folder as `start_server.bat`)
 2. Check token / location / environment values
 3. Restart the server after any `.env` edit
-4. See `README_FASTAPI.md` and `FIX_SQUARE_API_CONNECTION.md` for setup and connection troubleshooting
+4. See `README_FASTAPI.md` and `TROUBLESHOOTING_BOOKINGS.md` for setup and connection troubleshooting
 
 ### Database issues
 Delete the local DB and restart (it will be recreated):

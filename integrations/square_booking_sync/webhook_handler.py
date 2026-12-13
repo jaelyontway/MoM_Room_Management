@@ -4,7 +4,7 @@ import hmac
 import hashlib
 from flask import Flask, request, jsonify
 from config import Config
-from booking_sync import BookingSync
+from .booking_sync import BookingSync
 
 logger = logging.getLogger(__name__)
 

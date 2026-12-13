@@ -1,15 +1,15 @@
-"""Main entry point for room assignment dashboard."""
+"""Main entry point for Square Bookings Sync."""
 import logging
 import sys
 from config import Config
-from room_api import run_room_api_server
+from .webhook_handler import run_webhook_server
 
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('room_assignment.log'),
+        logging.FileHandler('square_bookings_sync.log'),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -18,16 +18,15 @@ logger = logging.getLogger(__name__)
 
 
 def main():
-    """Main entry point for room assignment dashboard."""
+    """Main entry point."""
     try:
         # Validate configuration
         Config.validate()
         logger.info("Configuration validated successfully")
         
-        # Start room assignment API server
-        logger.info("Starting Room Assignment Dashboard...")
-        logger.info("Open http://localhost:5001 in your browser")
-        run_room_api_server(port=5001)
+        # Start webhook server
+        logger.info("Starting Square Bookings Sync webhook server...")
+        run_webhook_server()
         
     except ValueError as e:
         logger.error(f"Configuration error: {e}")
@@ -43,5 +42,4 @@ def main():
 
 if __name__ == '__main__':
     main()
-
 

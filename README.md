@@ -21,6 +21,10 @@ python -m pip install -r requirements.txt
 
 ---
 
+## Optional Square booking sync
+
+The [Square booking sync integration](integrations/square_booking_sync/README.md) runs separately from the Dashboard.
+
 ## Problem
 
 Square Appointments doesn't support multi-staff bookings natively. When customers book a couple's massage online, only one therapist's calendar gets blocked. This solution automatically blocks a second available therapist at the same time.
