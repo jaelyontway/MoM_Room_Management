@@ -57,3 +57,24 @@ data/google_reviews/
 
 # Local copies of historical Dashboard guides
 /docs/archive/
+
+# Local Dashboard data and tools retained on this machine
+/room_assignments.db
+/room_assignments.db-*
+/integrations/
+/main.py
+/polling_mode.py
+/run_fresh.py
+/restart_server.py
+/readme_jaelyn.md
+/MoM_Room_Management.code-workspace
+/.cursor/
+
+# Publish only the documented Dashboard diagnostics
+/tools/diagnostics/*.py
+!/tools/diagnostics/__init__.py
+!/tools/diagnostics/dashboard_status.py
+!/tools/diagnostics/check_calendar_display.py
+/tools/diagnostics/square/*.py
+!/tools/diagnostics/square/__init__.py
+!/tools/diagnostics/square/probe_square_connection.py

@@ -1,5 +1,24 @@
 # dec_spa Changelog
 
+## 2026-12-12 — Publish the current 8002 Dashboard
+
+- **Before** — GitHub 的 `dec` 同时包含当前 Dashboard、独立的 Square 同步、个人工具和一份已跟踪的运行数据库。
+- **What changed** — 根目录 README 改为 Dashboard 快速开始，当前说明集中到 `docs/`，本机数据库、Square 同步和额外诊断停止跟踪，安装清单补上文件上传所需的 multipart 依赖。
+- **Why it works** — 新 checkout 可以从空库使用 Mock 预约，现有本机数据库和独立工具继续保留原路径。
+- **Code references** — `quick_start.ps1:1` 是本机入口，`requirements.txt:10` 声明运行依赖，`.gitignore` 的本机文件规则排除 SQLite 和独立工具。
+
+  ```powershell
+  & (Join-Path $PSScriptRoot 'start_server.ps1') -Local
+  ```
+
+  ```text
+  python-multipart>=0.0.22
+  /room_assignments.db
+  /integrations/
+  ```
+
+- **References** — `README.md:5` 说明 Mock 演示，`docs/dashboard.md:19` 记录启动流程，`docs/square.md:1` 记录 Square 配置。
+
 ## 2026-12-12 — Separate the current Dashboard from older tools
 
 - **Before** — 旧版 5001 的实现、重复指南和独立的 Square 预约同步脚本与 8002 的运行入口混在根目录。

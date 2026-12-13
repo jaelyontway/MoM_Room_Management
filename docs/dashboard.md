@@ -21,7 +21,7 @@ From the repository root, install the dependencies and launch the Dashboard:
 
 ```powershell
 python -m pip install -r requirements.txt
-.\start_server.ps1 -Local
+.\quick_start.ps1
 ```
 
 Open [the Dashboard](http://127.0.0.1:8002/) or check [API status](http://127.0.0.1:8002/api/status). Keep the server terminal open. For LAN access, run `.\start_server.ps1` or double-click `start_server.bat`, then open `http://<PC-IPv4>:8002` on a device on the same Wi-Fi. The launcher uses the active `python`, including an activated virtual environment.
@@ -30,9 +30,9 @@ To restart on Windows, run `.\restart_server.ps1` from another PowerShell window
 
 ### Demo with sample bookings
 
-Use a separate copy of this project with no real data. Before starting, leave `.env` absent, clear any Square credentials inherited by your shell, and leave `room_assignments.db` absent in that demo copy so the app creates a fresh SQLite database.
+Use a fresh checkout without a `.env` file or inherited Square credentials. The Dashboard creates a new local `room_assignments.db` at startup. Use a separate checkout for the demo if your existing checkout has live Square settings.
 
-1. Open the Dashboard, select **Today**, and click **Refresh**.
+1. Open the Dashboard and select **Today** to load the calendar.
 2. Confirm the status says **Using Mock Data** and the calendar shows sample appointment cards.
 3. Check for room labels on assigned cards or entries under **Unassigned Bookings** for any sample appointment without a room. Room assignments are computed when the calendar loads.
 
@@ -45,7 +45,7 @@ python -m pytest
 
 ### Run manual diagnostics
 
-From the repository root, run `python -m tools.diagnostics.dashboard_status` to check the running Dashboard. See the [developer tools guide](tools/README.md) for other diagnostics.
+From the repository root, run `python -m tools.diagnostics.dashboard_status` to check the running Dashboard. See the [developer tools guide](../tools/README.md) for other diagnostics.
 
 ## Room Setup
 
@@ -114,13 +114,9 @@ Room assignments are stored in `room_assignments.db` (SQLite) with the following
 
 **Important**: Manual assignments (`assigned_by = "manager"`) are NOT overwritten by auto-assignment.
 
-## Mock Data
+## Square configuration
 
-The application currently uses mock Square data for development. To integrate with real Square API:
-
-1. Update `app/mock_square.py` or create a real Square client
-2. Replace `MockSquareService` usage in `app/main.py` with real Square API calls
-3. See TODO comments in the code for integration points
+The Dashboard uses mock bookings when Square access is unconfigured. To connect an actual Square account, follow the [Square setup guide](square.md).
 
 ## Project Structure
 
@@ -141,13 +137,5 @@ The application currently uses mock Square data for development. To integrate wi
 ├── tests/                   # Automated tests
 ├── tools/diagnostics/       # Manual diagnostics
 ├── requirements.txt         # Python dependencies
-└── README_FASTAPI.md        # This file
+└── README.md                # Start here
 ```
-
-## Notes
-
-- Square is READ-ONLY in this project
-- Room assignments are stored ONLY in our database
-- This is a ROOM MANAGEMENT LAYER, not a scheduler
-- Code is deterministic and readable
-

@@ -34,7 +34,7 @@
 
 ## Code references
 
-- [app/room_assigner.py:488](app/room_assigner.py#L488) — 初排的排序规则；[app/room_assigner.py:1460](app/room_assigner.py#L1460) — 选房规则。
-- [app/room_assigner.py:850](app/room_assigner.py#L850) — 空档评分；[app/room_assigner.py:867](app/room_assigner.py#L867) — 双人房容量保护；[app/room_assigner.py:890](app/room_assigner.py#L890) — 单笔与连续两笔候选。
-- [tests/test_room_gap_assignment.py:11](tests/test_room_gap_assignment.py#L11) — Rm1 空档、锁定和双人房容量的回归测试。
-- [tests/test_room_gap_assignment.py:103](tests/test_room_gap_assignment.py#L103) — Lori 和 Mindy 的两笔联动案例。
+- [app/room_assigner.py:488](../app/room_assigner.py#L488) — 初排的排序规则；[app/room_assigner.py:1460](../app/room_assigner.py#L1460) — 选房规则。
+- [app/room_assigner.py:850](../app/room_assigner.py#L850) — 空档评分；[app/room_assigner.py:867](../app/room_assigner.py#L867) — 双人房容量保护；[app/room_assigner.py:890](../app/room_assigner.py#L890) — 单笔与连续两笔候选。
+- [tests/test_room_gap_assignment.py:11](../tests/test_room_gap_assignment.py#L11) — Rm1 空档、锁定和双人房容量的回归测试。
+- [tests/test_room_gap_assignment.py:103](../tests/test_room_gap_assignment.py#L103) — Lori 和 Mindy 的两笔联动案例。
